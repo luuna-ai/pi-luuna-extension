@@ -1,6 +1,6 @@
 {
   "name": "pi-luuna-extension",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A Pi extension that gives the agent Luuna's tickets, memory, prompts and intent through the lu CLI, with no Luuna runtime and no desktop app.",
   "type": "module",
   "license": "MIT",

@@ -2,11 +2,12 @@
  * Finding and running the `lu` binary.
  *
  * Every call is an argv array (no shell), runs at the repository root, and gets an environment
- * with Luuna's runtime credentials removed, so `lu` can never reach or start the runtime.
+ * with Luuna's runtime connection variables removed. LocalVerbProbe checks the native dispatch map.
  */
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
 
 /** Environment variables that would let `lu` reach the Luuna runtime or its secrets. */
 export const RUNTIME_ENV = [
@@ -32,29 +33,70 @@ export interface RunOptions {
   agent?: string;
 }
 
-/** Look for `lu` in: explicit path, $LU_BIN, then $PATH. */
+function expandHome(path: string): string {
+  return path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
+}
+
+function executable(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** The source-install launcher can start the runtime even for --component-verb.
+ * Resolve its configured native client without executing the launcher or loading credentials. */
+function localClient(path: string): string | undefined {
+  if (!executable(path)) return undefined;
+  try {
+    if (statSync(path).size <= 4096 &&
+        readFileSync(path, "utf8").includes('exec python3 "$HOME/.config/luuna/launch.py" client "$@"')) {
+      const settings = process.env.LUUNA_LAUNCH_CONFIG || join(homedir(), ".config/luuna/runtime.json");
+      const config = JSON.parse(readFileSync(settings, "utf8"));
+      const repo = expandHome(process.env.LUUNA_REPO || config.repository);
+      const target = expandHome(process.env.CARGO_TARGET_DIR || config.target_dir || "target");
+      const client = resolve(repo, target, "debug", "luuna-tui");
+      return executable(client) ? client : undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  return resolve(path);
+}
+
+/** Look for lu in the explicit path, $LU_BIN, or PATH. Respect an explicit override. */
 export function resolveLu(explicit?: string): string | undefined {
-  const candidates = [explicit, process.env.LU_BIN].filter(Boolean) as string[];
-  for (const c of candidates) if (existsSync(c)) return c;
-  const names = process.platform === "win32" ? ["lu.exe", "lu.cmd", "lu"] : ["lu"];
-  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
-    if (!dir) continue;
-    for (const n of names) {
-      const p = join(dir, n);
-      if (existsSync(p)) return p;
+  const override = explicit || process.env.LU_BIN;
+  if (override) return localClient(expandHome(override));
+  const names = process.platform === "win32" ? ["lu.exe", "lu"] : ["lu"];
+  for (const dir of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
+    for (const name of names) {
+      const path = resolve(dir, name);
+      if (executable(path)) return localClient(path);
     }
   }
   return undefined;
 }
 
 export function scrubbedEnv(agent?: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env, LUUNA_CLI_NAME: "lu" };
+  const env: NodeJS.ProcessEnv = { ...process.env, LUUNA_CLI_NAME: "lu", LUUNA_NO_AUTO_START: "1" };
   for (const k of RUNTIME_ENV) delete env[k];
-  if (agent) env.ROOTS_AGENT = agent;
+  // Git hooks can export the invoking repository’s paths. The checkout is chosen by cwd.
+  for (const key of ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX", "GIT_NAMESPACE"]) delete env[key];
+  // Atlas can consult gh for the current PR when priming a branch.
+  env.GH_TELEMETRY = "false";
+  if (agent) {
+    env.ROOTS_AGENT = agent;
+    env.LUUNA_ROOTS_AGENT = agent;
+  }
   return env;
 }
 
 export function runLu(bin: string, args: readonly string[], opts: RunOptions): Promise<LuResult> {
+  if (opts.signal?.aborted) return Promise.resolve({ code: 130, stdout: "", stderr: "Cancelled", timedOut: false });
   return new Promise((resolve) => {
     const child = spawn(bin, [...args], {
       cwd: opts.cwd,
@@ -70,13 +112,19 @@ export function runLu(bin: string, args: readonly string[], opts: RunOptions): P
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(killTimer);
       opts.signal?.removeEventListener("abort", onAbort);
       resolve({ code, stdout, stderr, timedOut });
     };
-    const onAbort = () => child.kill("SIGTERM");
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      child.kill("SIGTERM");
+      killTimer ??= setTimeout(() => child.kill("SIGKILL"), 1_000);
+    };
+    const onAbort = () => stop();
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
+      stop();
     }, opts.timeoutMs ?? 120_000);
     opts.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
@@ -85,22 +133,10 @@ export function runLu(bin: string, args: readonly string[], opts: RunOptions): P
       stderr += String(e);
       finish(127);
     });
-    child.on("close", (code) => finish(code ?? 1));
+    child.on("close", (code) => finish(opts.signal?.aborted ? 130 : code ?? 1));
     child.stdin.on("error", () => {});
     child.stdin.end(opts.stdin ?? "");
   });
-}
-
-/** Repository root for a folder (git toplevel), or the folder itself outside git. */
-export async function repoRoot(cwd: string): Promise<string> {
-  const r = await new Promise<LuResult>((resolve) => {
-    const c = spawn("git", ["rev-parse", "--show-toplevel"], { cwd, stdio: ["ignore", "pipe", "ignore"] });
-    let out = "";
-    c.stdout.setEncoding("utf8").on("data", (d: string) => (out += d));
-    c.on("error", () => resolve({ code: 1, stdout: "", stderr: "", timedOut: false }));
-    c.on("close", (code) => resolve({ code: code ?? 1, stdout: out, stderr: "", timedOut: false }));
-  });
-  return r.code === 0 && r.stdout.trim() ? r.stdout.trim() : cwd;
 }
 
 /**
@@ -114,7 +150,7 @@ export class LocalVerbProbe {
     this.bin = bin;
   }
   isLocal(words: readonly string[], cwd: string): Promise<boolean> {
-    const key = words.slice(0, 2).join(" ");
+    const key = JSON.stringify(words.slice(0, 2));
     let hit = this.cache.get(key);
     if (!hit) {
       hit = runLu(this.bin, ["--component-verb", ...words.slice(0, 2)], { cwd, timeoutMs: 15_000 }).then(
@@ -123,6 +159,12 @@ export class LocalVerbProbe {
       this.cache.set(key, hit);
     }
     return hit;
+  }
+  async run(words: readonly string[], opts: RunOptions): Promise<LuResult> {
+    if (!await this.isLocal(words, opts.cwd)) {
+      return { code: 1, stdout: "", stderr: `Installed lu does not recognize ${words.slice(0, 2).join(" ")} as local. Update Luuna.`, timedOut: false };
+    }
+    return runLu(this.bin, words, opts);
   }
 }
 
@@ -145,7 +187,11 @@ export class RepoLock {
   async run<T>(root: string, fn: () => Promise<T>): Promise<T> {
     const prev = this.tails.get(root) ?? Promise.resolve();
     const next = prev.then(fn, fn);
-    this.tails.set(root, next.catch(() => {}));
-    return next;
+    this.tails.set(root, next);
+    try {
+      return await next;
+    } finally {
+      if (this.tails.get(root) === next) this.tails.delete(root);
+    }
   }
 }

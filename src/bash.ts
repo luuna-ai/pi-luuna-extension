@@ -16,8 +16,8 @@ export function luCalls(command: string): string[][] {
     const words = tokenize(raw);
     // Skip leading env assignments and common wrappers.
     let i = 0;
-    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!)) i++;
-    while (i < words.length && ["sudo", "env", "exec", "command", "time", "nohup"].includes(words[i]!)) i++;
+    while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]!) ||
+      ["sudo", "env", "exec", "command", "time", "nohup"].includes(words[i]!))) i++;
     const head = words[i];
     if (!head) continue;
     const base = head.split("/").pop()!;
@@ -36,7 +36,8 @@ function tokenize(s: string): string[] {
 
 /** Calls that are always fine: help pages and the no-runtime top-level words. */
 export function harmless(words: readonly string[]): boolean {
-  if (words.length === 0) return true; // bare `lu` prints help when not on a terminal
-  if (words.includes("--help") || words.includes("-h")) return true;
-  return ["help", "prime", "--component-verb"].includes(words[0]!);
+  if (words.length === 0 || words[0] === "--component-verb") return false;
+  const end = words.indexOf("--");
+  if ((end < 0 ? words : words.slice(0, end)).some(w => w === "--help" || w === "-h")) return true;
+  return words[0] === "help";
 }

@@ -1,4 +1,4 @@
 ---
-description: Pick up the next ready Luuna ticket and work it through to closed
+description: Work a ready Luuna ticket, optionally by ticket ID
 ---
-Use the luuna skill. Find the highest-priority ready ticket with lu_tickets ready$1, claim it, read the project memory for the files involved, do the work and run the tests, close it, record any lesson a future agent would get wrong, and tell me to run /luuna-sync.
+Use the luuna skill. The optional ticket ID or selection criteria are "$@". Find ready work with lu_tickets ready and --respect-schedule. If no matching ticket is ready, tell me and stop. Read the ticket, claim it as this session’s agent, and proceed only after a successful claim. Check the relevant project memory, implement and verify the change, then close the ticket with the result. If blocked, record the blocker and leave the ticket open. Record any durable lesson and summarize what is ready to sync.

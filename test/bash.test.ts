@@ -12,9 +12,10 @@ test("finds lu calls in each command segment", () => {
   assert.deepEqual(luCalls("ls -la; cat lu.txt; git lu"), []);
 });
 
-test("help pages and prime are always fine", () => {
-  assert.ok(harmless([]));
+test("only help is exempt from local dispatch checks", () => {
+  assert.ok(!harmless([]));
+  assert.ok(!harmless(["--component-verb", "tickets", "ready"]));
   assert.ok(harmless(["plan", "--help"]));
-  assert.ok(harmless(["prime"]));
+  assert.ok(!harmless(["prime"])); // the checkout trust and native probe still apply
   assert.ok(!harmless(["plan", "list"]));
 });

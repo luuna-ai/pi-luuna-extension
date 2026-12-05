@@ -10,15 +10,16 @@ import { Type } from "typebox";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type LuResult, repoRoot, RepoLock, runLu } from "./lu.ts";
-import { forbiddenArg, type Group, VERBS } from "./verbs.ts";
+import { type LuResult, LocalVerbProbe, RepoLock } from "./lu.ts";
+import { hasStore, STORE, type Workspace } from "./workspace.ts";
+import { forbiddenArg, type Group, ruleFor, VERBS } from "./verbs.ts";
 
 export interface ToolEnv {
-  /** The resolved lu binary, or a message saying why there is none. */
-  bin(): { path?: string; problem?: string };
+  client(): { lu?: LocalVerbProbe; problem?: string };
+  workspace(cwd: string): Promise<Workspace>;
+  lock: RepoLock;
   agentName(): string;
-  /** Called after a write succeeds, e.g. to refresh the footer. */
-  afterWrite(root: string, ctx: ExtensionContext): Promise<void>;
+  afterWrite(ctx: ExtensionContext): Promise<void>;
 }
 
 const ABOUT: Record<Group, { label: string; what: string; snippet: string; guideline: string }> = {
@@ -64,7 +65,7 @@ function rejectsJsonFlag(r: LuResult): boolean {
   );
 }
 
-function failed(r: LuResult): boolean {
+export function failed(r: LuResult): boolean {
   if (r.code !== 0 || r.timedOut) return true;
   try {
     const j = JSON.parse(r.stdout) as { success?: boolean; error?: unknown };
@@ -93,7 +94,6 @@ function render(r: LuResult): { text: string; truncated: boolean } {
 }
 
 export function registerLuTools(pi: ExtensionAPI, env: ToolEnv): void {
-  const lock = new RepoLock();
   for (const group of Object.keys(VERBS) as Group[]) {
     const rules = VERBS[group];
     const verbs = Object.keys(rules);
@@ -117,38 +117,44 @@ export function registerLuTools(pi: ExtensionAPI, env: ToolEnv): void {
       async execute(_id, params, signal, _onUpdate, ctx) {
         const verb = params.verb as string;
         const args = params.args ?? [];
-        const rule = rules[verb];
+        const rule = ruleFor(group, verb, args);
         const fail = (text: string) => ({
           content: [{ type: "text" as const, text }],
           details: { argv: [group, verb, ...args], code: -1 },
           isError: true,
         });
         if (!rule) return fail(`lu ${group} ${verb} is not available to the agent here.`);
-        const bin = env.bin();
-        if (!bin.path) return fail(`lu is not available: ${bin.problem ?? "not found"}.`);
-        const bad = forbiddenArg(args);
-        if (bad) return fail(`Refused: ${bad}. The agent acts only as itself; a person makes human decisions.`);
-        if (rule.confirm) {
+        if (!ctx.isProjectTrusted()) return fail("Trust this project in Pi to enable its Luuna stores.");
+        const { lu, problem } = env.client();
+        if (!lu) return fail(`lu is not available: ${problem ?? "not found"}.`);
+        const ws = await env.workspace(ctx.cwd);
+        const root = ws.root;
+        const helpOnly = args.length === 1 && (args[0] === "--help" || args[0] === "-h");
+        if (verb !== "init" && !helpOnly && !hasStore(root, group)) {
+          return fail(`No ${STORE[group]}/config.yaml in ${root}. Use /luuna-init to create the missing stores.`);
+        }
+        const bad = forbiddenArg(args, env.agentName());
+        if (bad) return fail(`Refused ${bad}. This Pi session acts as ${env.agentName()}.`);
+        if (rule.confirm && !helpOnly) {
           if (!ctx.hasUI) return fail(`lu ${group} ${verb} needs a person to confirm, and this session has no UI.`);
-          const ok = await ctx.ui.confirm(`Allow lu ${group} ${verb}?`, `lu ${[group, verb, ...args].join(" ")}`);
+          const ok = await ctx.ui.confirm(`Allow lu ${group} ${verb}?`, `${root}\nlu ${[group, verb, ...args].join(" ")}`);
           if (!ok) return fail(`The person declined lu ${group} ${verb}.`);
         }
-        const root = await repoRoot(ctx.cwd);
         const agent = rule.agent ? env.agentName() : undefined;
         const call = async () => {
           let argv = [group, verb, ...args];
           if (rule.asFlag && !args.some((a) => a === "--as" || a.startsWith("--as="))) argv.push("--as", env.agentName());
           if (wantsJson(verb, args)) argv.push("--json");
-          let r = await runLu(bin.path!, argv, { cwd: root, stdin: params.stdin, signal, agent });
+          let r = await lu.run(argv, { cwd: root, stdin: params.stdin, signal, agent });
           if (argv.at(-1) === "--json" && failed(r) && rejectsJsonFlag(r)) {
             argv = argv.slice(0, -1);
-            r = await runLu(bin.path!, argv, { cwd: root, stdin: params.stdin, signal, agent });
+            r = await lu.run(argv, { cwd: root, stdin: params.stdin, signal, agent });
           }
           return { r, argv };
         };
-        const { r, argv } = rule.writes ? await lock.run(root, call) : await call();
+        const { r, argv } = rule.writes ? await env.lock.run(ws.commonDir ?? root, call) : await call();
         const isError = failed(r);
-        if (rule.writes && !isError) await env.afterWrite(root, ctx).catch(() => {});
+        if (rule.writes && !isError) await env.afterWrite(ctx).catch(() => {});
         const out = render(r);
         return {
           content: [{ type: "text" as const, text: out.text }],
