@@ -48,7 +48,6 @@ export const VERBS: Record<Group, Record<string, VerbRule>> = {
     doctor: {},
     config: { writes: true },
     init: { writes: true },
-    sync: { writes: true, confirm: true },
   },
   memory: {
     record: { writes: true },
@@ -77,7 +76,6 @@ export const VERBS: Record<Group, Record<string, VerbRule>> = {
     archive: { writes: true, confirm: true },
     delete: { writes: true, confirm: true },
     "delete-domain": { writes: true, confirm: true },
-    sync: { writes: true, confirm: true },
   },
   prompts: {
     query: {},
@@ -103,7 +101,6 @@ export const VERBS: Record<Group, Record<string, VerbRule>> = {
     config: { writes: true },
     init: { writes: true },
     archive: { writes: true, confirm: true },
-    sync: { writes: true, confirm: true },
   },
   intent: {
     init: { writes: true },
@@ -128,13 +125,21 @@ export const VERBS: Record<Group, Record<string, VerbRule>> = {
 
 export const GROUPS = Object.keys(VERBS) as Group[];
 
-/** Words the model may never pass, whatever the verb. */
-export function forbiddenArg(args: readonly string[]): string | undefined {
+/** The selected agent identity belongs to the Pi session. */
+export function forbiddenArg(args: readonly string[], agent: string): string | undefined {
   for (let i = 0; i < args.length; i++) {
-    const a = args[i] ?? "";
-    // Acting as a person in Intent is never the agent's to do.
-    if (a === "--as" && /^human:/i.test(args[i + 1] ?? "")) return "--as human:…";
-    if (/^--as=human:/i.test(a)) return a;
+    const arg = args[i]!;
+    if (arg === "--as" && args[i + 1] !== agent) return "--as";
+    if (arg.startsWith("--as=") && arg.slice(5) !== agent) return arg;
   }
   return undefined;
+}
+
+/** All three store doctors can remove or rewrite records when --fix is supplied. */
+export function ruleFor(group: Group, verb: string, args: readonly string[]): VerbRule | undefined {
+  const verbs = VERBS[group];
+  if (!Object.hasOwn(verbs, verb)) return undefined;
+  if (group === "tickets" && verb === "update" && args.includes("--claim")) return { writes: true, asFlag: true };
+  if (verb === "doctor" && args.includes("--fix")) return { writes: true, confirm: true };
+  return verbs[verb];
 }

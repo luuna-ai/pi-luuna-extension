@@ -4,6 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveLu } from "../src/lu.ts";
 
+/**
+ * The lu the tests use, resolved once with the real HOME: a source-install launcher
+ * (~/.local/bin/lu running $HOME/.config/luuna/launch.py) resolves to its native client here.
+ * A test that replaces HOME must set LU_BIN to this first, or the extension cannot find lu.
+ */
 export const LU = resolveLu();
 
 /** A fresh git repository with an empty HOME, so a test can prove nothing was written there. */

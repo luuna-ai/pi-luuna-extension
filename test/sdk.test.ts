@@ -14,6 +14,8 @@ const EXTENSION = fileURLToPath(new URL("../extensions/luuna/index.ts", import.m
 test("a Pi session uses lu through the extension, with no runtime", { skip: !LU && "lu not found" }, async () => {
   const { repo, home } = scratchRepo();
   const oldHome = process.env.HOME;
+  const oldBin = process.env.LU_BIN;
+  process.env.LU_BIN = LU;
   process.env.HOME = home;
   process.env.PI_CODING_AGENT_DIR = `${home}/.pi-agent`;
   const faux = createFauxCore({ provider: "luuna-faux" });
@@ -23,6 +25,7 @@ test("a Pi session uses lu through the extension, with no runtime", { skip: !LU 
       fauxAssistantMessage([fauxToolCall("lu_tickets", { verb: "new-issue", args: ["--title", "From Pi"] })], { stopReason: "toolUse" }),
       fauxAssistantMessage([fauxToolCall("bash", { command: "lu plan list" })], { stopReason: "toolUse" }),
       fauxAssistantMessage([fauxToolCall("write", { path: ".luuna/missions/issues.jsonl", content: "{}" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage([fauxToolCall("lu_tickets", { verb: "show-issue", args: ["missing-id"] })], { stopReason: "toolUse" }),
       fauxAssistantMessage([fauxText("done")]),
       fauxAssistantMessage([fauxText("ok")]),
     ]);
@@ -53,13 +56,14 @@ test("a Pi session uses lu through the extension, with no runtime", { skip: !LU 
       await session.prompt("Set up tickets and add one");
       const results = session.messages.filter((m: any) => m.role === "toolResult") as any[];
       const text = (m: any) => m.content.map((c: any) => c.text ?? "").join("");
-      assert.equal(results.length, 4, JSON.stringify(results.map((r) => [r.toolName, text(r)])));
+      assert.equal(results.length, 5, JSON.stringify(results.map((r) => [r.toolName, text(r)])));
       assert.ok(!results[0].isError, text(results[0]));
       assert.match(text(results[1]), /"success": true/);
       assert.ok(results[2].isError, "lu plan list must be blocked");
       assert.match(text(results[2]), /needs the Luuna runtime/);
       assert.ok(results[3].isError, "direct store write must be blocked");
       assert.match(text(results[3]), /do not edit \.luuna\/missions/);
+      assert.ok(results[4].isError, "native CLI errors must reach the model");
       // The stores were created during the first run, so the context arrives with the next one.
       await session.prompt("What is ready?");
       // Pi sends changed sections as a system patch message; find ours.
@@ -70,6 +74,8 @@ test("a Pi session uses lu through the extension, with no runtime", { skip: !LU 
       session.dispose();
     }
   } finally {
+    if (oldBin === undefined) delete process.env.LU_BIN;
+    else process.env.LU_BIN = oldBin;
     process.env.HOME = oldHome;
     delete process.env.PI_CODING_AGENT_DIR;
   }

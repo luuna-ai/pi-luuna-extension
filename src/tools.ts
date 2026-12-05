@@ -7,20 +7,25 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type LuResult, repoRoot, RepoLock, runLu } from "./lu.ts";
-import { forbiddenArg, type Group, VERBS } from "./verbs.ts";
+import { type LuResult, LocalVerbProbe, RepoLock } from "./lu.ts";
+import { hasStore, STORE, workspace, type Workspace } from "./workspace.ts";
+import { forbiddenArg, type Group, ruleFor, VERBS } from "./verbs.ts";
 import { auditConfig, formatReport, readable } from "./config.ts";
-import { readFileSync } from "node:fs";
 
 export interface ToolEnv {
-  /** The resolved lu binary, or a message saying why there is none. */
-  bin(): { path?: string; problem?: string };
+  /** The local-verb client when lu passed the handshake, or why there is none. */
+  client(): { lu?: LocalVerbProbe; problem?: string };
+  /** The checkout (git top level, or the folder itself) for a working directory. */
+  workspace(cwd: string): Promise<Workspace>;
+  /** Serialises store writes per checkout (keyed by the git common dir, so linked worktrees share it). */
+  lock: RepoLock;
+  /** The session's agent:<name> identity; throws when the configured identity is not one. */
   agentName(): string;
   /** Called after a write succeeds, e.g. to refresh the footer. */
-  afterWrite(root: string, ctx: ExtensionContext): Promise<void>;
+  afterWrite(ctx: ExtensionContext): Promise<void>;
 }
 
 const ABOUT: Record<Group, { label: string; what: string; snippet: string; guideline: string }> = {
@@ -66,7 +71,7 @@ function rejectsJsonFlag(r: LuResult): boolean {
   );
 }
 
-function failed(r: LuResult): boolean {
+export function failed(r: LuResult): boolean {
   if (r.code !== 0 || r.timedOut) return true;
   try {
     const j = JSON.parse(r.stdout) as { success?: boolean; error?: unknown };
@@ -95,7 +100,6 @@ function render(r: LuResult): { text: string; truncated: boolean } {
 }
 
 export function registerLuTools(pi: ExtensionAPI, env: ToolEnv): void {
-  const lock = new RepoLock();
   for (const group of Object.keys(VERBS) as Group[]) {
     const rules = VERBS[group];
     const verbs = Object.keys(rules);
@@ -119,38 +123,50 @@ export function registerLuTools(pi: ExtensionAPI, env: ToolEnv): void {
       async execute(_id, params, signal, _onUpdate, ctx) {
         const verb = params.verb as string;
         const args = params.args ?? [];
-        const rule = rules[verb];
+        const rule = ruleFor(group, verb, args);
         const fail = (text: string) => ({
           content: [{ type: "text" as const, text }],
           details: { argv: [group, verb, ...args], code: -1 },
           isError: true,
         });
         if (!rule) return fail(`lu ${group} ${verb} is not available to the agent here.`);
-        const bin = env.bin();
-        if (!bin.path) return fail(`lu is not available: ${bin.problem ?? "not found"}.`);
-        const bad = forbiddenArg(args);
-        if (bad) return fail(`Refused: ${bad}. The agent acts only as itself; a person makes human decisions.`);
-        if (rule.confirm) {
+        if (!ctx.isProjectTrusted()) return fail("Trust this project in Pi to enable its Luuna stores.");
+        const { lu, problem } = env.client();
+        if (!lu) return fail(`lu is not available: ${problem ?? "not found"}.`);
+        const ws = await env.workspace(ctx.cwd);
+        const root = ws.root;
+        const helpOnly = args.length === 1 && (args[0] === "--help" || args[0] === "-h");
+        if (verb !== "init" && !helpOnly && !hasStore(root, group)) {
+          return fail(`No ${STORE[group]}/config.yaml in ${root}. Use /luuna-init to create the missing stores.`);
+        }
+        let identity: string;
+        try {
+          identity = env.agentName();
+        } catch (error) {
+          return fail(error instanceof Error ? error.message : String(error));
+        }
+        const bad = forbiddenArg(args, identity);
+        if (bad) return fail(`Refused ${bad}. This Pi session acts as ${identity}.`);
+        if (rule.confirm && !helpOnly) {
           if (!ctx.hasUI) return fail(`lu ${group} ${verb} needs a person to confirm, and this session has no UI.`);
-          const ok = await ctx.ui.confirm(`Allow lu ${group} ${verb}?`, `lu ${[group, verb, ...args].join(" ")}`);
+          const ok = await ctx.ui.confirm(`Allow lu ${group} ${verb}?`, `${root}\nlu ${[group, verb, ...args].join(" ")}`);
           if (!ok) return fail(`The person declined lu ${group} ${verb}.`);
         }
-        const root = await repoRoot(ctx.cwd);
-        const agent = rule.agent ? env.agentName() : undefined;
+        const agent = rule.agent ? identity : undefined;
         const call = async () => {
           let argv = [group, verb, ...args];
-          if (rule.asFlag && !args.some((a) => a === "--as" || a.startsWith("--as="))) argv.push("--as", env.agentName());
+          if (rule.asFlag && !args.some((a) => a === "--as" || a.startsWith("--as="))) argv.push("--as", identity);
           if (wantsJson(verb, args)) argv.push("--json");
-          let r = await runLu(bin.path!, argv, { cwd: root, stdin: params.stdin, signal, agent });
+          let r = await lu.run(argv, { cwd: root, stdin: params.stdin, signal, agent });
           if (argv.at(-1) === "--json" && failed(r) && rejectsJsonFlag(r)) {
             argv = argv.slice(0, -1);
-            r = await runLu(bin.path!, argv, { cwd: root, stdin: params.stdin, signal, agent });
+            r = await lu.run(argv, { cwd: root, stdin: params.stdin, signal, agent });
           }
           return { r, argv };
         };
-        const { r, argv } = rule.writes ? await lock.run(root, call) : await call();
+        const { r, argv } = rule.writes ? await env.lock.run(ws.commonDir ?? root, call) : await call();
         const isError = failed(r);
-        if (rule.writes && !isError) await env.afterWrite(root, ctx).catch(() => {});
+        if (rule.writes && !isError) await env.afterWrite(ctx).catch(() => {});
         const out = render(r);
         return {
           content: [{ type: "text" as const, text: out.text }],
@@ -165,9 +181,10 @@ export function registerLuTools(pi: ExtensionAPI, env: ToolEnv): void {
 /**
  * lu_config: read-only. `audit` lists the repository's Luuna configuration files and what to fix,
  * each with the lu command that fixes it; `read` shows one of those files. It never writes, so a
- * side agent can explain and check a setup and leave the changes to lu or the person.
+ * side agent can explain and check a setup and leave the changes to lu or the person. It runs no lu
+ * and only reads files, so it works without lu and in a project Pi does not trust yet.
  */
-export function registerConfigTool(pi: ExtensionAPI): void {
+export function registerConfigTool(pi: ExtensionAPI, checkout: (cwd: string) => Promise<Workspace> = workspace): void {
   pi.registerTool({
     name: "lu_config",
     label: "lu config",
@@ -185,7 +202,7 @@ export function registerConfigTool(pi: ExtensionAPI): void {
       path: Type.Optional(Type.String({ description: "For read: AGENTS.md, CLAUDE.md, .gitattributes, .luuna/<store>/config.yaml, .luuna/tui.json or .pi/settings.json" })),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
-      const root = await repoRoot(ctx.cwd);
+      const { root } = await checkout(ctx.cwd);
       if (params.action === "audit") {
         const report = auditConfig(root);
         return { content: [{ type: "text" as const, text: formatReport(report) }], details: undefined };
