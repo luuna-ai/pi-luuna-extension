@@ -1,0 +1,33 @@
+{
+  "name": "pi-luuna-extension",
+  "version": "0.1.0",
+  "description": "A Pi extension that gives the agent Luuna's tickets, memory, prompts and intent through the lu CLI, with no Luuna runtime and no desktop app.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["pi-package", "luuna", "lu"],
+  "engines": { "node": ">=22.19.0" },
+  "pi": {
+    "extensions": ["./extensions/luuna/index.ts"],
+    "skills": ["./skills"],
+    "prompts": ["./prompts/*.md"],
+    "changelogPath": "./CHANGELOG.md"
+  },
+  "files": ["extensions", "src", "skills", "prompts", "README.md", "CHANGELOG.md"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "check": "sh scripts/check.sh"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@types/node": "*",
+    "typebox": "*",
+    "typescript": "*"
+  }
+}
