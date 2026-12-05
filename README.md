@@ -14,9 +14,11 @@ desktop app, and it refuses any `lu` command that would start the runtime.
 | **Guards** | Before `write`, `edit` and `bash`, asks lu's own guards (`lu tickets guard`, `lu memory hook`, `lu intent guard`) and blocks what they refuse, such as hand edits to `.luuna/missions/*.jsonl` or `.luuna/roots/human/`. |
 | **No-runtime guard** | Blocks bash commands that call a runtime verb (`lu plan …`, `lu run …`, `lu tickets list`, …), because those would quietly start the Luuna runtime. |
 | **Memory on read** | When the agent reads a file with Atlas records anchored to it, the records are attached to the read result. |
+| **Tool** `lu_config` | Read-only: audits AGENTS.md, CLAUDE.md, each store's `config.yaml`, the union-merge lines in `.gitattributes`, `.luuna/tui.json` and `.pi`, and names the `lu` command that fixes each finding. Works without `lu`. |
 | **Footer** | `luuna · <repo> · 3 ready · local` |
-| **Commands** (typed by you, never by the model) | `/luuna` status, `/luuna-init` create the stores, `/luuna-sync` commit `.luuna/` changes, `/luuna-prime` reload context |
-| **Skill and prompt** | The `luuna` skill (the work loop and rules) and `/luuna-next` (work the next ready ticket) |
+| **Commands** (typed by you, never by the model) | `/luuna` status, `/luuna-init` create the stores, `/luuna-sync` commit `.luuna/` changes, `/luuna-prime` reload context, `/luuna-config` audit the setup |
+| **Skills** | `luuna` (the work loop and rules) and `luuna-config` (what each configuration file does and how to change it) |
+| **Prompts** | `/luuna-next` work the next ready ticket · `/luuna-ticket <description>` file well-formed tickets · `/luuna-expert <area>` create a memory domain seeded from the code · `/luuna-agent <job>` write a reusable agent prompt and store it in `lu prompts` · `/luuna-learn` record this session's lessons · `/luuna-setup` audit the setup and plan the fixes |
 
 What stays human-only: committing `.luuna/` (`/luuna-sync`), deleting, archiving, compacting and
 pruning (the tool asks you to confirm, and refuses without a UI), and every decision about intent
@@ -43,6 +45,20 @@ Change the agent's Intent identity with `--lu-agent agent:<name>` (default `agen
 
 If you already have an older hand-made `luuna` extension in `~/.pi/agent/extensions/`, remove it so
 the two don't both register tools and commands.
+
+## Driving it from another app
+
+The extension works the same in Pi's RPC and print modes, so a host application (such as a Luuna
+workbench side panel) can run Pi headless with this package and send it prompts:
+
+```bash
+pi --mode rpc -e /path/to/pi-luuna-extension
+```
+
+Without a UI, verbs that need a person's confirmation (delete, archive, compact, prune, sync) are
+refused with a message rather than run; in RPC mode the host receives the confirmation as an
+extension UI request and answers it. The prompts above are the ready-made actions such a host can
+offer as buttons (`/luuna-ticket …`, `/luuna-expert …`, `/luuna-setup`).
 
 ## How it keeps the runtime out
 
@@ -74,4 +90,6 @@ model, so it needs no API key.
 | `src/guards.ts` | Translating Pi tool calls into lu's guard hooks |
 | `src/bash.ts` | Finding `lu` calls in a bash command |
 | `src/context.ts` | Building the `<luuna>` context section |
+| `src/config.ts` | Auditing the repository's Luuna configuration (lu_config, /luuna-config) |
 | `skills/luuna/SKILL.md` | What the agent reads when working with Luuna |
+| `skills/luuna-config/SKILL.md` | What the agent reads when explaining or checking the setup |

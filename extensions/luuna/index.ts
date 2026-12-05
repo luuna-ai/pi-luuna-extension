@@ -8,6 +8,7 @@
  * - guards: lu's own store guards on write/edit/bash, and a block on runtime verbs in bash
  * - project memory attached when the agent reads a file that has Atlas records
  * - a footer status and /luuna, /luuna-init, /luuna-sync, /luuna-prime commands
+ * - lu_config and /luuna-config: read and audit the repository's Luuna configuration
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
@@ -16,7 +17,8 @@ import { harmless, luCalls } from "../../src/bash.ts";
 import { gatherPrime, readyCount } from "../../src/context.ts";
 import { denyReason, hookPayload, memoryForRead } from "../../src/guards.ts";
 import { handshake, LocalVerbProbe, repoRoot, resolveLu, runLu } from "../../src/lu.ts";
-import { registerLuTools } from "../../src/tools.ts";
+import { registerConfigTool, registerLuTools } from "../../src/tools.ts";
+import { auditConfig, formatReport } from "../../src/config.ts";
 
 const STATUS_KEY = "luuna";
 const SECTION = "luuna";
@@ -61,6 +63,8 @@ export default function luuna(pi: ExtensionAPI) {
       return refreshStatus(ctx);
     },
   });
+
+  registerConfigTool(pi);
 
   pi.on("session_start", async (_event, ctx) => {
     const flag = pi.getFlag("lu-bin");
@@ -182,6 +186,14 @@ export default function luuna(pi: ExtensionAPI) {
       await refreshPrime();
       await refreshStatus(ctx);
       ctx.ui.notify(prime ? `luuna: context reloaded (${prime.length} chars)` : "luuna: no context (no stores?)", "info");
+    },
+  });
+
+  pi.registerCommand("luuna-config", {
+    description: "Audit this repository's Luuna configuration (AGENTS.md, CLAUDE.md, stores, merge rules)",
+    handler: async (_args, ctx) => {
+      const report = auditConfig(root ?? (await repoRoot(ctx.cwd)));
+      ctx.ui.notify(formatReport(report), report.findings.some((f) => f.severity === "warn") ? "warning" : "info");
     },
   });
 }
