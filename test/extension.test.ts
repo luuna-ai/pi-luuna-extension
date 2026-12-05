@@ -58,7 +58,7 @@ test("full local workflow with no runtime", { skip: !LU && "lu not found" }, asy
   try {
     const f = fakePi();
     luuna(f.pi);
-    assert.deepEqual([...f.tools.keys()].sort(), ["lu_intent", "lu_memory", "lu_prompts", "lu_tickets"]);
+    assert.deepEqual([...f.tools.keys()].sort(), ["lu_config", "lu_intent", "lu_memory", "lu_prompts", "lu_tickets"]);
 
     await f.emit("session_start", { reason: "startup" }, f.ctx(repo));
     assert.match(f.status.get("luuna") ?? "", /no tickets store · local$/);
@@ -153,4 +153,16 @@ test("without lu the tools explain what is missing", async () => {
     process.env.PATH = oldPath;
     if (oldBin) process.env.LU_BIN = oldBin;
   }
+});
+
+test("lu_config audits and reads configuration without lu", async () => {
+  const { repo } = scratchRepo();
+  const f = fakePi();
+  luuna(f.pi);
+  const audit = await call(f, repo, "lu_config", { action: "audit" });
+  assert.match(audit.text, /Luuna configuration in/);
+  assert.ok(!audit.isError);
+  const refused = await call(f, repo, "lu_config", { action: "read", path: ".luuna/missions/issues.jsonl" });
+  assert.ok(refused.isError);
+  assert.ok(f.commands.has("luuna-config"));
 });

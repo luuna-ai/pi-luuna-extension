@@ -18,6 +18,9 @@ verb's own command-line `args`, and returns lu's JSON.
 
 Use `args: ["--help"]` with any verb to see its flags.
 
+`lu_config` (actions `audit` and `read`) explains how the repository is set up for Luuna without
+changing anything; see the `luuna-config` skill when the user asks about configuration.
+
 ## The work loop
 
 1. `lu_tickets ready` and pick one. `lu_tickets show-issue <id>` for the detail.

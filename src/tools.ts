@@ -12,6 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type LuResult, repoRoot, RepoLock, runLu } from "./lu.ts";
 import { forbiddenArg, type Group, VERBS } from "./verbs.ts";
+import { auditConfig, formatReport, readable } from "./config.ts";
+import { readFileSync } from "node:fs";
 
 export interface ToolEnv {
   /** The resolved lu binary, or a message saying why there is none. */
@@ -158,4 +160,51 @@ export function registerLuTools(pi: ExtensionAPI, env: ToolEnv): void {
       },
     });
   }
+}
+
+/**
+ * lu_config: read-only. `audit` lists the repository's Luuna configuration files and what to fix,
+ * each with the lu command that fixes it; `read` shows one of those files. It never writes, so a
+ * side agent can explain and check a setup and leave the changes to lu or the person.
+ */
+export function registerConfigTool(pi: ExtensionAPI): void {
+  pi.registerTool({
+    name: "lu_config",
+    label: "lu config",
+    description:
+      "Explain and check how this repository is set up for Luuna, without changing anything. " +
+      'action "audit" lists AGENTS.md, CLAUDE.md, each .luuna store\'s config.yaml, the union-merge lines in .gitattributes, ' +
+      ".luuna/tui.json and .pi, with findings and the lu command that fixes each. " +
+      'action "read" with path shows one of those files.',
+    promptSnippet: "Audit or read this repository's Luuna configuration (lu_config)",
+    promptGuidelines: [
+      "Use lu_config audit when the user asks how Luuna is configured here, why agents miss context, or what to set up next; report each finding with its fix command and let the user decide.",
+    ],
+    parameters: Type.Object({
+      action: StringEnum(["audit", "read"] as const, { description: "audit, or read one file" }),
+      path: Type.Optional(Type.String({ description: "For read: AGENTS.md, CLAUDE.md, .gitattributes, .luuna/<store>/config.yaml, .luuna/tui.json or .pi/settings.json" })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const root = await repoRoot(ctx.cwd);
+      if (params.action === "audit") {
+        const report = auditConfig(root);
+        return { content: [{ type: "text" as const, text: formatReport(report) }], details: undefined };
+      }
+      const file = params.path ? readable(root, params.path) : undefined;
+      if (!file) {
+        return {
+          content: [{ type: "text" as const, text: `lu_config read shows only Luuna configuration files; ${params.path ?? "(no path)"} is not one.` }],
+          details: undefined,
+          isError: true,
+        };
+      }
+      let text: string;
+      try {
+        text = readFileSync(file, "utf8");
+      } catch {
+        return { content: [{ type: "text" as const, text: `${params.path} does not exist.` }], details: undefined, isError: true };
+      }
+      return { content: [{ type: "text" as const, text: render({ code: 0, stdout: text, stderr: "", timedOut: false } as LuResult).text }], details: undefined };
+    },
+  });
 }
