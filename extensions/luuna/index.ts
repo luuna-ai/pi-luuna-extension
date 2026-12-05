@@ -4,106 +4,145 @@
  *
  * What it adds to Pi:
  * - tools lu_tickets, lu_memory, lu_prompts, lu_intent (src/tools.ts)
- * - session context from `lu prime` + `lu intent prime --hook` as one system-prompt section
- * - guards: lu's own store guards on write/edit/bash, and a block on runtime verbs in bash
+ * - session context from `lu prime` + `lu intent prime --hook` as one system-prompt section,
+ *   reloaded from disk before every user turn
+ * - guards: lu's own store guards on write/edit/bash, and in bash a block on runtime verbs and on
+ *   store writes that bypass the lu_* tools
  * - project memory attached when the agent reads a file that has Atlas records
- * - a footer status and /luuna, /luuna-init, /luuna-sync, /luuna-prime commands
+ * - a footer status, and commands: /luuna (src/dashboard.ts), /luuna-init (src/init.ts),
+ *   /luuna-workflow (src/workflow.ts), and /luuna-sync, /luuna-prime, /luuna-prompt,
+ *   /luuna-memory, /luuna-repos, /luuna-config (src/commands.ts)
  * - lu_config and /luuna-config: read and audit the repository's Luuna configuration
+ *
+ * Nothing runs lu until Pi trusts the project: an untrusted checkout gets no handshake, no
+ * context, no guards and no lu_* tool calls.
  */
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
+import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { basename } from "node:path";
 import { harmless, luCalls } from "../../src/bash.ts";
+import { registerCommands } from "../../src/commands.ts";
 import { gatherPrime, readyCount } from "../../src/context.ts";
+import { registerDashboard } from "../../src/dashboard.ts";
 import { denyReason, hookPayload, memoryForRead } from "../../src/guards.ts";
-import { handshake, LocalVerbProbe, repoRoot, resolveLu, runLu } from "../../src/lu.ts";
-import { registerConfigTool, registerLuTools } from "../../src/tools.ts";
-import { auditConfig, formatReport } from "../../src/config.ts";
+import type { LuunaHost } from "../../src/host.ts";
+import { registerInit } from "../../src/init.ts";
+import { handshake, LocalVerbProbe, type LuResult, RepoLock, resolveLu, runLu } from "../../src/lu.ts";
+import { registerConfigTool, registerLuTools, type ToolEnv } from "../../src/tools.ts";
+import { type Group, ruleFor, VERBS } from "../../src/verbs.ts";
+import { registerWorkflow } from "../../src/workflow.ts";
+import { hasStore, workspace, type Workspace } from "../../src/workspace.ts";
 
 const STATUS_KEY = "luuna";
 const SECTION = "luuna";
+const UNTRUSTED = "project not trusted (trust this project in Pi to enable its Luuna stores)";
+const AGENT_ID = /^agent:[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
-export default function luuna(pi: ExtensionAPI) {
+/** The Pi extension factory. Pi loads only this default export. */
+export default function luuna(pi: ExtensionAPI): void {
+  createLuuna(pi);
+}
+
+/** Registers everything on `pi` and returns the host the feature modules get, so tests can drive it. */
+export function createLuuna(pi: ExtensionAPI): LuunaHost {
+  /** The resolved lu binary; usable only once the handshake has set `client`. */
   let bin: string | undefined;
+  /** Set only when the project is trusted and lu passed the handshake. */
+  let client: LocalVerbProbe | undefined;
   let problem: string | undefined = "not checked yet";
-  let probe: LocalVerbProbe | undefined;
-  let root: string | undefined;
-  let prime = "";
-  /** Set when a lu write may have changed what `lu prime` prints; refreshed before the next run. */
-  let primeDirty = false;
+  let cached: { cwd: string; result: Promise<Workspace> } | undefined;
+  const lock = new RepoLock();
 
-  pi.registerFlag("lu-bin", { description: "Path to the lu binary (default: $LU_BIN, then PATH)", type: "string" });
-  pi.registerFlag("lu-agent", { description: "Intent identity for agent writes (default agent:pi)", type: "string" });
+  pi.registerFlag("lu-bin", { description: "Path to lu (default: $LU_BIN, then PATH)", type: "string" });
+  pi.registerFlag("lu-agent", { description: "Agent identity for claims and Intent (default agent:pi)", type: "string" });
 
-  const agentName = () => {
-    const v = pi.getFlag("lu-agent");
-    return typeof v === "string" && v.trim() ? v.trim() : process.env.ROOTS_AGENT || "agent:pi";
-  };
+  function project(cwd: string) {
+    if (cached?.cwd !== cwd) cached = { cwd, result: workspace(cwd) };
+    return cached.result;
+  }
 
-  async function refreshStatus(ctx: ExtensionContext) {
+  /** The session's agent identity. Throws when the configured one is not agent:<name>. */
+  function agentName(): string {
+    const flag = pi.getFlag("lu-agent");
+    const [source, raw] =
+      typeof flag === "string" && flag.trim() ? ["--lu-agent", flag]
+      : process.env.LUUNA_ROOTS_AGENT ? ["LUUNA_ROOTS_AGENT", process.env.LUUNA_ROOTS_AGENT]
+      : process.env.ROOTS_AGENT ? ["ROOTS_AGENT", process.env.ROOTS_AGENT]
+      : ["default", "agent:pi"];
+    const value = raw.trim();
+    if (!AGENT_ID.test(value)) {
+      throw new Error(`The Luuna identity from ${source} (${JSON.stringify(value)}) is not agent:<name>. Set --lu-agent to one, for example agent:pi.`);
+    }
+    return value;
+  }
+
+  function identityProblem(): string | undefined {
+    try {
+      agentName();
+      return undefined;
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  async function status(ctx: ExtensionContext) {
     if (!ctx.hasUI) return;
-    if (!bin) return ctx.ui.setStatus(STATUS_KEY, `luuna · ${problem}`);
-    const r = root ?? ctx.cwd;
-    const n = await readyCount(bin, r);
-    const parts = ["luuna", basename(r)];
-    parts.push(n === undefined ? "no tickets store" : `${n} ready`);
-    parts.push("local");
-    ctx.ui.setStatus(STATUS_KEY, parts.join(" · "));
+    if (!ctx.isProjectTrusted()) return ctx.ui.setStatus(STATUS_KEY, "luuna · project untrusted");
+    if (!client) return ctx.ui.setStatus(STATUS_KEY, `luuna · ${problem}`);
+    const { root } = await project(ctx.cwd);
+    const count = await readyCount(client, root);
+    const availability = hasStore(root, "tickets") ? "tickets unavailable" : "no tickets store";
+    const summary = count === undefined ? availability : `${count > 50 ? "50+" : count} ready`;
+    ctx.ui.setStatus(STATUS_KEY, `luuna · ${basename(root)} · ${summary} · local`);
   }
 
-  async function refreshPrime(signal?: AbortSignal) {
-    prime = bin && root ? await gatherPrime(bin, root, signal) : "";
+  async function prime(ctx: ExtensionContext) {
+    if (!client || !ctx.isProjectTrusted()) return "";
+    return gatherPrime(client, (await project(ctx.cwd)).root, ctx.signal);
   }
 
-  registerLuTools(pi, {
-    bin: () => ({ path: bin, problem }),
-    agentName,
-    afterWrite: (_root, ctx) => {
-      primeDirty = true;
-      return refreshStatus(ctx);
-    },
-  });
-
-  registerConfigTool(pi);
+  const env: ToolEnv = { client: () => ({ lu: client, problem }), workspace: project, lock, agentName, afterWrite: status };
+  registerLuTools(pi, env);
+  registerConfigTool(pi, project);
+  registerCommands(pi, env, prime);
 
   pi.on("session_start", async (_event, ctx) => {
+    cached = undefined;
+    client = undefined;
     const flag = pi.getFlag("lu-bin");
-    const found = resolveLu(typeof flag === "string" ? flag : undefined);
-    root = await repoRoot(ctx.cwd);
-    if (!found) {
-      bin = undefined;
-      problem = "lu not found (install Luuna, or set LU_BIN / --lu-bin)";
-    } else {
-      const hs = await handshake(found, root);
-      bin = hs.ok ? found : undefined;
-      problem = hs.problem;
-      probe = hs.ok ? new LocalVerbProbe(found) : undefined;
+    bin = resolveLu(typeof flag === "string" ? flag : undefined);
+    if (!bin) problem = "lu not found (install Luuna, or set LU_BIN / --lu-bin)";
+    else if (!ctx.isProjectTrusted()) problem = UNTRUSTED;
+    else {
+      const result = await handshake(bin, (await project(ctx.cwd)).root);
+      if (result.ok) {
+        client = new LocalVerbProbe(bin);
+        problem = undefined;
+      } else problem = result.problem ?? "lu unavailable";
     }
-    await refreshPrime(ctx.signal);
-    await refreshStatus(ctx);
+    await status(ctx);
   });
 
-  pi.on("session_compact", async (_event, ctx) => {
-    await refreshPrime(ctx.signal);
-  });
-
-  // One stable section: Pi only re-sends a section when its text changes.
+  // Reload from disk for every user turn, including the first turn after compaction.
+  // Another Pi session or Luuna itself may have changed the work between turns.
   pi.on("before_agent_start", async (event, ctx) => {
-    if (primeDirty) {
-      primeDirty = false;
-      await refreshPrime(ctx.signal);
-    }
-    if (prime) event.systemPromptOptions.sections[SECTION] = prime;
+    const [context] = await Promise.all([prime(ctx), status(ctx)]);
+    if (context) event.systemPromptOptions.sections[SECTION] = context;
     else delete event.systemPromptOptions.sections[SECTION];
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    if (!bin) return;
-    const cwd = root ?? ctx.cwd;
     if (isToolCallEventType("bash", event)) {
-      for (const words of luCalls(event.input.command)) {
+      const calls = luCalls(event.input.command);
+      const root = calls.length ? (await project(ctx.cwd)).root : ctx.cwd;
+      for (const words of calls) {
+        if (words.length === 0 || words[0] === "--component-verb") {
+          return { block: true, reason: "Use /luuna for local status and the lu_* tools for repository work." };
+        }
         if (harmless(words)) continue;
-        if (!(await probe!.isLocal(words, cwd))) {
+        if (!client || !ctx.isProjectTrusted()) {
+          return { block: true, reason: `Luuna is unavailable in this Pi session: ${host.blocked(ctx) ?? problem ?? "lu not available"}.` };
+        }
+        if (!(await client.isLocal(words, root))) {
           return {
             block: true,
             reason:
@@ -112,88 +151,67 @@ export default function luuna(pi: ExtensionAPI) {
               "repos and publishing are not available here.",
           };
         }
+        const [group, verb] = words;
+        if (group === "prime") continue;
+        const rule = group && verb && Object.hasOwn(VERBS, group) ? ruleFor(group as Group, verb, words.slice(2)) : undefined;
+        if (!rule || rule.writes || !hasStore(root, group as Group)) {
+          return { block: true, reason: "Use the repository's lu_* tools for local work and /luuna-sync to commit stores." };
+        }
       }
     }
-    if (event.toolName === "read") return;
-    const payload = hookPayload(event.toolName, event.input as Record<string, unknown>, cwd);
+    if (!client || !ctx.isProjectTrusted() || event.toolName === "read") return;
+    const payload = hookPayload(event.toolName, event.input as Record<string, unknown>, ctx.cwd);
     if (!payload) return;
-    const reason = await denyReason(bin, event.toolName, payload, cwd);
+    const { root } = await project(ctx.cwd);
+    const reason = await denyReason(client, event.toolName, payload, root, ctx.signal);
     if (reason) return { block: true, reason };
   });
 
   pi.on("tool_result", async (event, ctx) => {
-    if (!bin || event.toolName !== "read" || event.isError) return;
-    const cwd = root ?? ctx.cwd;
-    const payload = hookPayload("read", event.input as Record<string, unknown>, cwd);
+    if (!client || !ctx.isProjectTrusted() || event.toolName !== "read" || event.isError) return;
+    const { root } = await project(ctx.cwd);
+    if (!hasStore(root, "memory")) return;
+    const payload = hookPayload("read", event.input as Record<string, unknown>, ctx.cwd);
     if (!payload) return;
-    const memory = await memoryForRead(bin, payload, cwd);
-    if (!memory) return;
-    return { content: [...event.content, { type: "text" as const, text: `\n\n${memory}` }] };
+    const memory = await memoryForRead(client, payload, root, ctx.signal);
+    if (memory) return { content: [...event.content, { type: "text" as const, text: "\n\n" + memory }] };
   });
 
-  pi.registerCommand("luuna", {
-    description: "Luuna status: lu binary, ready tickets, intent queue",
-    handler: async (_args, ctx) => {
-      if (!bin) return ctx.ui.notify(`luuna: ${problem}`, "warning");
-      const r = root ?? ctx.cwd;
-      const [ready, queue] = await Promise.all([
-        runLu(bin, ["tickets", "ready"], { cwd: r }),
-        runLu(bin, ["intent", "queue"], { cwd: r }),
-      ]);
-      ctx.ui.notify(
-        [`lu: ${bin}`, `repo: ${r}`, "", ready.stdout.trim() || ready.stderr.trim(), "", queue.stdout.trim() || queue.stderr.trim()].join("\n"),
-        "info",
-      );
-      await refreshStatus(ctx);
+  const refused = (stderr: string): LuResult => ({ code: 126, stdout: "", stderr, timedOut: false });
+
+  // The contract feature modules see (src/host.ts). Keep these members when changing this file.
+  const host: LuunaHost = {
+    bin: () => (client ? bin : undefined),
+    problem: () => (client ? undefined : problem),
+    blocked: (ctx) => {
+      if (!ctx.isProjectTrusted()) return UNTRUSTED;
+      if (!client) return problem ?? "lu not available";
+      return identityProblem();
     },
-  });
-
-  pi.registerCommand("luuna-init", {
-    description: "Create the Luuna stores (.luuna/missions, atlas, beacon, roots) in this repository",
-    handler: async (_args, ctx) => {
-      if (!bin) return ctx.ui.notify(`luuna: ${problem}`, "warning");
-      const r = root ?? ctx.cwd;
-      if (!(await ctx.ui.confirm("Create Luuna stores?", `In ${r}/.luuna/`))) return;
-      const out: string[] = [];
-      for (const g of ["tickets", "memory", "prompts", "intent"]) {
-        const res = await runLu(bin, [g, "init"], { cwd: r });
-        out.push(`${g}: ${res.code === 0 ? "ok" : (res.stdout + res.stderr).trim()}`);
+    root: async (ctx) => (await project(ctx.cwd)).root,
+    agentName,
+    run: async (ctx, args, opts = {}) => {
+      const why = host.blocked(ctx);
+      if (why || !client || !bin) return refused(why ?? "lu not available");
+      if (args.length === 0 || args[0]!.startsWith("-")) return refused("Name a lu verb, for example tickets ready.");
+      const ws = await project(ctx.cwd);
+      if (!(await client.isLocal(args, ws.root))) {
+        return refused(`\`lu ${args.slice(0, 2).join(" ")}\` needs the Luuna runtime, which this extension never uses.`);
       }
-      ctx.ui.notify(out.join("\n"), "info");
-      await refreshPrime();
-      await refreshStatus(ctx);
+      const path = bin;
+      const go = () => runLu(path, args, { cwd: ws.root, stdin: opts.stdin, signal: opts.signal, timeoutMs: opts.timeoutMs, agent: agentName() });
+      // Serialise anything that may write with the lu_* tools' writes to the same checkout.
+      const [group, verb] = args;
+      const rule = verb && Object.hasOwn(VERBS, group!) ? ruleFor(group as Group, verb, args.slice(2)) : undefined;
+      const readOnly = group === "prime" || (rule !== undefined && !rule.writes);
+      return readOnly ? go() : lock.run(ws.commonDir ?? ws.root, go);
     },
-  });
+    // The context section reloads before every turn, so a refresh only has to redraw the footer.
+    refresh: (ctx) => status(ctx),
+  };
 
-  pi.registerCommand("luuna-sync", {
-    description: "Commit .luuna/ changes (lu tickets/memory/prompts sync)",
-    handler: async (_args, ctx) => {
-      if (!bin) return ctx.ui.notify(`luuna: ${problem}`, "warning");
-      const r = root ?? ctx.cwd;
-      if (!(await ctx.ui.confirm("Commit Luuna changes?", "Stages and commits .luuna/ changes with git"))) return;
-      const out: string[] = [];
-      for (const g of ["tickets", "memory", "prompts"]) {
-        const res = await runLu(bin, [g, "sync"], { cwd: r });
-        out.push(`${g}: ${(res.stdout + res.stderr).trim().split("\n")[0] ?? ""}`);
-      }
-      ctx.ui.notify(out.join("\n"), "info");
-    },
-  });
-
-  pi.registerCommand("luuna-prime", {
-    description: "Reload Luuna context (lu prime) into the system prompt",
-    handler: async (_args, ctx) => {
-      await refreshPrime();
-      await refreshStatus(ctx);
-      ctx.ui.notify(prime ? `luuna: context reloaded (${prime.length} chars)` : "luuna: no context (no stores?)", "info");
-    },
-  });
-
-  pi.registerCommand("luuna-config", {
-    description: "Audit this repository's Luuna configuration (AGENTS.md, CLAUDE.md, stores, merge rules)",
-    handler: async (_args, ctx) => {
-      const report = auditConfig(root ?? (await repoRoot(ctx.cwd)));
-      ctx.ui.notify(formatReport(report), report.findings.some((f) => f.severity === "warn") ? "warning" : "info");
-    },
-  });
+  registerDashboard(pi, host);
+  registerInit(pi, host);
+  registerWorkflow(pi, host);
+  return host;
 }
