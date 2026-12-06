@@ -27,6 +27,7 @@ import type { LuunaHost } from "./host.ts";
 import { loadSettings, type LuunaSettings } from "./settings.ts";
 import { WORKFLOW_COMMAND } from "./workflow.ts";
 import { hasStore } from "./workspace.ts";
+import { resolveProjectId } from "./runtime-watch.ts";
 import {
   type Action,
   buildView,
@@ -199,7 +200,9 @@ export class DashboardSession {
     if (client.problem) return { problem: clean(client.problem), health: { error: clean(client.problem) }, runs: { error: "no runtime" } };
     const health = parseHealth(await client.health().catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) })));
     if (health.error) return { health, runs: { error: "the runtime did not answer" } };
-    return { health, runs: parseRuns(await this.rt(client, ["run", "list", "--json"]), root) };
+    // The same project scoping as the footer and /luuna-runs: the runtime project of this checkout.
+    const project = await resolveProjectId({ run: (args) => this.rt(client, args) }, this.ctx.cwd).catch(() => undefined);
+    return { health, runs: parseRuns(await this.rt(client, ["run", "list", "--json"]), root, project) };
   }
 
   /** Luuna's settings as they are now (read again each time, like /luuna-workflow does). */
@@ -236,6 +239,7 @@ export class DashboardSession {
       prompts,
       workflow: { enabled: settings.enabled, command: WORKFLOW_COMMAND, diagnostics: settings.diagnostics },
       ...(runtime ? { runtime } : {}),
+      ...(runtime ? { warnings: [...(host.warnings?.() ?? [])] } : {}),
     };
   }
 

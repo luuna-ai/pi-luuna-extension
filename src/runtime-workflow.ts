@@ -10,7 +10,7 @@ import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-c
 import type { RuntimeClient } from "./runtime-client.ts";
 import type { LuunaHost } from "./host.ts";
 import { isTicketId } from "./workflow.ts";
-import { MAX_ACTIVE, isActiveState, parseRuns, resolveProjectId } from "./runtime-watch.ts";
+import { MAX_ACTIVE, isExecutingState, parseRuns, resolveProjectId } from "./runtime-watch.ts";
 
 export const SHIP_COMMAND = "luuna-ship";
 const USAGE = `Usage: /${SHIP_COMMAND} <issue-or-ticket-id>, for example /${SHIP_COMMAND} myrepo-a1b2.`;
@@ -60,7 +60,7 @@ export function shipInstructions(input: {
     : "approve by delegation with lu_runtime plan approve <plan> --hands-off (if it says no approver is set, file that as a dogfood ticket and move on to the next ready ticket)";
   const t = input.runtimeTicket ? id : "<ticket>";
   const pre = [
-    `Runtime build ${preflight.build ?? "unknown"}; ${preflight.activeRuns} active run(s) of ${MAX_ACTIVE}.`,
+    `Runtime build ${preflight.build ?? "unknown"}; ${preflight.activeRuns} run(s) executing (limit about ${MAX_ACTIVE}).`,
     preflight.baseline
       ? `Latest baseline: ${preflight.baseline.state}${preflight.baseline.commit ? ` at ${preflight.baseline.commit.slice(0, 12)}` : ""}.`
       : "No baseline found for this project.",
@@ -83,7 +83,7 @@ export function shipInstructions(input: {
     full
       ? `4. Approve: lu_runtime approve-policy <plan> --json first. If the policy passes, the plan is approved hands-off. If it is refused, read which rules failed, then either narrow the plan and re-scout, or ${delegate}. Never stop to ask the person; decide and keep going.`
       : "4. Approve: lu_runtime approve-policy <plan> --json. If the policy passes, the plan is approved hands-off. If it does not, show which rules failed, then ask me (the person) to approve with lu_runtime plan approve <plan> --hands-off; never approve on my behalf.",
-    `5. Run: if ${MAX_ACTIVE} runs are already active, wait for one to finish before starting another. Follow the run with lu_runtime run follow <run> until it settles.`,
+    `5. Run: if about ${MAX_ACTIVE} runs are already executing (waiting runs such as plan_ready do not count), wait for one to finish before starting another. Follow the run with lu_runtime run follow <run> until it settles.`,
     "6. Audit: lu_runtime run audit <run>. On a failing required check, show the failing test from lu_runtime run artifact.",
     "7. Report: the plan, the run id, its final state, and the pull request url from lu_runtime publication <run> --json. I merge; Luuna never merges.",
     full
@@ -104,12 +104,12 @@ export async function shipPreflight(client: RuntimeClient, project: string | und
   if ("error" in h) return { error: `The Luuna runtime is not answering: ${h.error}. Start it (just lu-restart) and check lu health.` };
   if (h.status !== "ok") return { error: `The Luuna runtime reports status "${h.status}". Check lu health and lu doctor.` };
   const warnings: string[] = [];
-  const out: ShipPreflight = { build: h.build_identity?.slice(0, 8), activeRuns: 0, warnings };
+  const out: ShipPreflight = { build: h.build_identity?.replace(/^sha256:/, "").slice(0, 8), activeRuns: 0, warnings };
 
   const runs = await client.run(["run", "list", "--json"], { signal, timeoutMs: 20_000 });
   if (runs.ok) {
-    out.activeRuns = parseRuns(runs.json).filter((r) => isActiveState(r.state) && (!project || !r.project || r.project === project)).length;
-    if (out.activeRuns >= MAX_ACTIVE) warnings.push(`${out.activeRuns} runs are active; the runtime refuses a fifth. Wait for one to finish.`);
+    out.activeRuns = parseRuns(runs.json).filter((r) => isExecutingState(r.state) && (!project || !r.project || r.project === project)).length;
+    if (out.activeRuns >= MAX_ACTIVE) warnings.push(`${out.activeRuns} runs are executing; the runtime may refuse another (limit about ${MAX_ACTIVE}). Wait for one to finish; runs waiting on a plan or approval do not count.`);
   } else warnings.push("Could not list runs (lu run list --json failed).");
 
   // Real shape: `lu baselines <project> --json` -> [{id, run_id, project_id, identity: {commit, ...}, status: "passed"|"failed"}].

@@ -67,17 +67,17 @@ labels?}}` files a `bug` ticket labelled `dogfood` with the run id and the exact
 list, the flow and the lessons are in the `luuna-runtime` skill, so the tool's own prompt stays
 short.
 
-**Commands.** `/luuna-ship <issue-or-ticket>` checks health, the baseline and the active runs, then
+**Commands.** `/luuna-ship <issue-or-ticket>` checks health, the baseline and the executing runs, then
 sends the agent the runtime workflow. `/luuna-runs` lists this project's runs. `/luuna` → `u` shows
 runtime health and runs.
 
 **Watcher, widget and notifications.** While the mode is runtime, the extension polls
 `lu run list --json` every `watch.intervalMs` and `lu health --json` every few polls. A widget shows
-one line per active run (`<id>  <kind>  <ticket>  <state>  <age>  [$cost]`) and the status line
+one line per executing run, then the waiting runs under a heading (`<short id>  <kind>  <ticket>  <state>  <age>  [$cost]`) and the status line
 reads like `2 runs · validating, reviewing`. When a run settles you get a notification and a
 `luuna-run` result card (state, PR url or stop reason, the audit command), and, with
 `watch.wakeAgent`, the agent gets a follow-up so it keeps driving. A fifth run is queued by the
-extension instead of being refused by the runtime (four active runs is the maximum).
+extension instead of being refused by the runtime (about four executing runs is the maximum; waiting runs such as plan_ready do not count). Short ids are the 8 characters after the `<kind>-` prefix, the form lu accepts.
 
 **Autonomy.** With `autonomy: "full"` (the default) nothing in the loop waits on a person: the
 policy approves first; only when the policy *refuses* the plan (failing rules) does the agent approve
@@ -175,7 +175,7 @@ dashboard.
 
 | Screen | What it shows | Keys |
 |---|---|---|
-| Home | Repository, `lu`, agent identity, ready tickets, intent queue, memory and prompt counts; in runtime mode also the runtime's health, build hash and active runs | `t` tickets · `i` intent queue · `m` memory · `p` prompts · `u` runs (runtime mode) · `r` refresh |
+| Home | Repository, `lu`, agent identity, ready tickets, intent queue, memory and prompt counts; in runtime mode also the runtime's health, build hash, executing and waiting runs of this project, and the preflight warnings | `t` tickets · `i` intent queue · `m` memory · `p` prompts · `u` runs (runtime mode) · `r` refresh |
 | Runs (runtime mode) | This project's runs from `lu run list --json`, newest first, active ones marked | enter opens one · `r` refresh |
 | A run | `lu run show <id>` and the latest 20 events of `lu run events <id>` | `r` refresh |
 | Ready tickets | Tickets ready to start (`lu tickets ready --respect-schedule`), highest priority first; more than 200 shows "200+" | enter opens one · `r` refresh |

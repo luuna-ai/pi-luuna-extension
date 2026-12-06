@@ -121,9 +121,11 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
     const summary = count === undefined ? availability : `${count > 50 ? "50+" : count} ready`;
     if (mode === "runtime") {
       const hash = (health?.build_identity ?? "").replace(/^sha256:/, "").slice(0, 8) || "unknown";
-      const runs = watch?.watcher.active().length ?? 0;
-      const warn = warnings.length ? ` · ${warnings.length} warning${warnings.length === 1 ? "" : "s"}` : "";
-      return ctx.ui.setStatus(STATUS_KEY, `luuna · ${basename(root)} · runtime ${hash} · ${runs} run${runs === 1 ? "" : "s"} · ${summary}${warn}`);
+      const all = watch?.watcher.active().length ?? 0;
+      const runs = watch?.watcher.executing().length ?? 0;
+      const waiting = all - runs;
+      const warn = warnings.length ? ` · ${warnings.length} warning${warnings.length === 1 ? "" : "s"} (/luuna status)` : "";
+      return ctx.ui.setStatus(STATUS_KEY, `luuna · ${basename(root)} · runtime ${hash} · ${runs} executing${waiting ? `, ${waiting} waiting` : ""} · ${summary}${warn}`);
     }
     ctx.ui.setStatus(STATUS_KEY, `luuna · ${basename(root)} · ${summary} · local${runtimeDown ? ` · ${runtimeDown}` : ""}`);
   }

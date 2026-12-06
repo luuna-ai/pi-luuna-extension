@@ -15,8 +15,8 @@ test("parseRuns reads the real run list shape", () => {
   assert.equal(runs[0]!.project, "demo");
   assert.equal(runs[1]!.kind, "baseline");
   const text = runsListing(runs, NOW);
-  assert.match(text, /^1 active of 2/);
-  assert.match(text.split("\n")[1]!, /^\* run-fake-1\s+workflow\s+ticket-1\s+running\s+5m/);
+  assert.match(text, /^1 executing, 0 waiting, of 2/);
+  assert.match(text.split("\n")[1]!, /^\* fake-1\s+workflow\s+ticket-1\s+running\s+5m/);
 });
 
 function host(client: any): any {
@@ -32,7 +32,7 @@ test("/luuna-runs lists runs from the fake lu", async () => {
   const notes: any[] = [];
   await handler("", { hasUI: true, ui: { notify: (t: string, l: string) => notes.push({ t, l }) } });
   assert.equal(notes[0].l, "info");
-  assert.match(notes[0].t, /run-fake-1/);
+  assert.match(notes[0].t, /\* fake-1 /);
 });
 
 test("watcher settles a fake run and warns when a run needs a person", async () => {

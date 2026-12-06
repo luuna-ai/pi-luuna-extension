@@ -48,7 +48,7 @@ test("read-only verb returns a short summary with JSON in details", async () => 
   const { call, fake } = setup();
   const r = await call("lu_runtime", { args: ["run", "list"] });
   assert.equal(r.isError, undefined);
-  assert.match(r.content[0].text, /2 item\(s\)/);
+  assert.match(r.content[0].text, /2 run\(s\), newest first/);
   assert.match(r.content[0].text, new RegExp(FAKE_RUN_ID));
   assert.ok(Array.isArray(r.details.json));
   assert.deepEqual(fake.calls().at(-1), ["run", "list", "--json"]);

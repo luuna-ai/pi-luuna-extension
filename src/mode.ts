@@ -12,7 +12,7 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { runtimeRule, type RuntimeClient, type RuntimeHealth } from "./runtime-client.ts";
-import { isActiveState } from "./runtime-watch.ts";
+import { isExecutingState } from "./run-states.ts";
 
 export type Mode = "runtime" | "local";
 export type ModeSetting = "auto" | Mode;
@@ -93,20 +93,23 @@ export function preflightWarnings(f: PreflightFacts): string[] {
   if (offDefault && (f.dirtyStoreFiles ?? 0) > 0) {
     out.push(`${f.dirtyStoreFiles} uncommitted .luuna store file(s) on ${f.branch}: tickets filed here disappear on a branch switch. Commit them (/luuna-sync) first.`);
   }
-  if (f.activeRuns !== undefined && f.activeRuns >= MAX_ACTIVE_RUNS) out.push(`${f.activeRuns} active runs: the runtime is full (max ${MAX_ACTIVE_RUNS}); a new run must wait.`);
-  else if (f.activeRuns) out.push(`${f.activeRuns} active run(s) of ${MAX_ACTIVE_RUNS}.`);
+  if (f.activeRuns !== undefined && f.activeRuns >= MAX_ACTIVE_RUNS) {
+    out.push(`${f.activeRuns} runs executing: the runtime is probably at its limit (about ${MAX_ACTIVE_RUNS} executing runs); a new run may be refused until one finishes. Runs waiting on a plan, approval or review do not count.`);
+  } else if (f.activeRuns) out.push(`${f.activeRuns} run(s) executing (limit about ${MAX_ACTIVE_RUNS}).`);
   return out;
 }
 
 
-/** Pure: how many runs in `lu run list --json` output are still active. */
-export function countActiveRuns(json: unknown): number | undefined {
+/** Pure: how many runs in `lu run list --json` output are executing (live worker), for `project` when given. */
+export function countActiveRuns(json: unknown, project?: string): number | undefined {
   const list = Array.isArray(json) ? json : isObj(json) && Array.isArray(json.runs) ? json.runs : undefined;
   if (!list) return undefined;
   return list.filter((r) => {
     if (!isObj(r)) return false;
+    const p = r.project_id ?? r.project;
+    if (project && typeof p === "string" && p && p !== project) return false;
     const s = r.status ?? r.state ?? r.phase;
-    return typeof s === "string" && isActiveState(s);
+    return typeof s === "string" && isExecutingState(s);
   }).length;
 }
 
@@ -165,7 +168,7 @@ export async function gatherFacts(client: RuntimeClient, root: string, opts: { h
   f.defaultBranch = originHead ? originHead.replace(/^origin\//, "") : branch ? await defaultBranch(root) : undefined;
   if (status !== undefined) f.dirtyStoreFiles = status ? status.split("\n").length : 0;
   if (baselines?.ok) f.baseline = latestBaseline(baselines.json);
-  if (runs?.ok) f.activeRuns = countActiveRuns(runs.json);
+  if (runs?.ok) f.activeRuns = countActiveRuns(runs.json, opts.project);
   return f;
 }
 

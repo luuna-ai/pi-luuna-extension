@@ -97,6 +97,55 @@ export function scrubbedEnv(agent?: string): NodeJS.ProcessEnv {
   return env;
 }
 
+/**
+ * Spawn options for lu children: on POSIX each child leads its own process group (detached), so
+ * killChild can stop the whole tree. `lu` is often the launcher (sh -> python3 launch.py), which
+ * starts the real luuna-tui as a grandchild; killing only the launcher pid orphans it.
+ */
+export const GROUP_SPAWN = process.platform === "win32" ? {} : { detached: true };
+
+function signalTree(child: import("node:child_process").ChildProcess, sig: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (pid === undefined) return;
+  if (process.platform === "win32") {
+    try {
+      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).on("error", () => {});
+    } catch {
+      /* gone */
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, sig);
+    return;
+  } catch {
+    /* no such group (not detached, or already gone) */
+  }
+  try {
+    if (child.exitCode === null && child.signalCode === null) child.kill(sig);
+  } catch {
+    /* gone */
+  }
+}
+
+/**
+ * Stop a child and everything it started: SIGTERM to its process group now, SIGKILL to the group
+ * after graceMs. Never waits; the timer does not hold the process. Safe on a child that already
+ * exited: its group may still hold a grandchild (a follow that ended on pr_opened), so the group is
+ * signalled regardless.
+ */
+export function killChild(child: import("node:child_process").ChildProcess, graceMs = 2_000): void {
+  signalTree(child, "SIGTERM");
+  if (process.platform !== "win32") {
+    const t = setTimeout(() => signalTree(child, "SIGKILL"), graceMs);
+    t.unref?.();
+  }
+  // Drop our ends of the pipes so an orphaned grandchild holding them cannot keep us alive.
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+  child.stdin?.destroy();
+}
+
 export function runLu(bin: string, args: readonly string[], opts: RunOptions): Promise<LuResult> {
   if (opts.signal?.aborted) return Promise.resolve({ code: 130, stdout: "", stderr: "Cancelled", timedOut: false });
   return new Promise((resolve) => {
@@ -105,6 +154,7 @@ export function runLu(bin: string, args: readonly string[], opts: RunOptions): P
       env: opts.env ?? scrubbedEnv(opts.agent),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      ...GROUP_SPAWN,
     });
     let stdout = "";
     let stderr = "";
@@ -114,19 +164,19 @@ export function runLu(bin: string, args: readonly string[], opts: RunOptions): P
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      clearTimeout(killTimer);
       opts.signal?.removeEventListener("abort", onAbort);
       resolve({ code, stdout, stderr, timedOut });
     };
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const stop = () => {
-      child.kill("SIGTERM");
-      killTimer ??= setTimeout(() => child.kill("SIGKILL"), 1_000);
+    // On abort or timeout, answer at once and never wait for the child's close: a child that ignores
+    // SIGTERM (or keeps its pipes open) would otherwise hold the caller forever. SIGKILL follows in 2 s.
+    const stop = (code: number) => {
+      finish(code);
+      killChild(child);
     };
-    const onAbort = () => stop();
+    const onAbort = () => stop(130);
     const timer = setTimeout(() => {
       timedOut = true;
-      stop();
+      stop(124);
     }, opts.timeoutMs ?? 120_000);
     opts.signal?.addEventListener("abort", onAbort, { once: true });
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
@@ -135,7 +185,11 @@ export function runLu(bin: string, args: readonly string[], opts: RunOptions): P
       stderr += String(e);
       finish(127);
     });
-    child.on("close", (code) => finish(opts.signal?.aborted ? 130 : code ?? 1));
+    child.on("close", (code) => {
+      finish(opts.signal?.aborted ? 130 : code ?? 1);
+      // The launcher may have left a grandchild in its group; the runtime daemon runs in its own session.
+      killChild(child);
+    });
     child.stdin.on("error", () => {});
     child.stdin.end(opts.stdin ?? "");
   });

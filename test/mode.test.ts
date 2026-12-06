@@ -47,10 +47,10 @@ test("preflightWarnings: each check, and none when all is well", () => {
   assert.match(all[1]!, /baseline is failed/);
   assert.match(all[2]!, /not main/);
   assert.match(all[3]!, /2 uncommitted \.luuna/);
-  assert.match(all[4]!, /full/);
+  assert.match(all[4]!, /4 runs executing.*probably at its limit \(about 4/);
   assert.match(preflightWarnings({ baseline: null })[0]!, /No baseline/);
   assert.match(preflightWarnings({ baseline: { state: "passed", commit: "aaa" }, head: "bbb111" })[0]!, /not at the current base/);
-  assert.match(preflightWarnings({ activeRuns: 2 })[0]!, /2 active run/);
+  assert.match(preflightWarnings({ activeRuns: 2 })[0]!, /2 run\(s\) executing/);
 });
 
 test("countActiveRuns and latestBaseline parse runtime JSON", () => {
@@ -77,7 +77,7 @@ test("preflight against the fake runtime: active runs and baseline", async () =>
   const client = createRuntimeClient({ cwd: fake.dir, luBin: fake.bin });
   const home = mkdtempSync(join(tmpdir(), "mode-home-"));
   const warnings = await preflight(client, fake.dir, { health: FAKE_HEALTH, home });
-  assert.ok(warnings.some((w) => /1 active run/.test(w)), warnings.join("\n"));
+  assert.ok(warnings.some((w) => /1 run\(s\) executing/.test(w)), warnings.join("\n"));
   assert.ok(fake.calls().some((c) => c[0] === "baselines" && c.includes("--json")));
   fake.set({ baselines: [] });
   assert.ok((await preflight(client, fake.dir, { home })).some((w) => /No baseline/.test(w)));

@@ -1,11 +1,13 @@
 /**
  * Runtime mode has one model tool, lu_runtime (docs/runtime-mode.md, part B):
- *  - lu_runtime {args}: one allowlisted verb; a short summary for the model, full JSON in details.
+ *  - lu_runtime {args}: one allowlisted verb; a verb-specific summary for the model (src/runtime-summaries.ts; the model never sees details), full JSON in details.
  *  - lu_runtime {args:["run","follow",id]}: streams a run as a phase checklist; Esc stops following, not the run.
  *  - lu_runtime {dogfood:{title,run?,output}}: files a pain-point ticket (bug, dogfood) in the local store.
  * Gates: forbidden verbs are refused, `human: "confirm"` verbs need a person in the UI, and the
  * approval hash and approver of `plan approve` come from the confirmed plan, never from the model.
  */
+import { usageProblem } from "./runtime-usage.ts";
+import { hasVerbSummary, scalarLines, verbSummary } from "./runtime-summaries.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, truncateTail } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -85,6 +87,7 @@ function list(v: unknown): string {
 
 /** A short, model-facing summary of a runtime JSON answer. */
 export function summarize(args: string[], json: unknown): string {
+  if (hasVerbSummary(args)) return verbSummary(args, json);
   const verb = verbWords(args).join(" ");
   if (Array.isArray(json) || Array.isArray(find(json, ["runs", "tickets", "plans", "items", "projects"], 0))) {
     const arr = (Array.isArray(json) ? json : find(json, ["runs", "tickets", "plans", "items", "projects"], 0)) as unknown[];
@@ -95,7 +98,7 @@ export function summarize(args: string[], json: unknown): string {
       const title = str(find(o, ["title", "name"], 0));
       return `- ${id}${st ? ` [${st}]` : ""}${title ? ` ${title}` : ""}`;
     });
-    return `lu ${verb}: ${arr.length} item(s)\n${rows.join("\n")}${arr.length > 20 ? `\n… ${arr.length - 20} more in details` : ""}`;
+    return `lu ${verb}: ${arr.length} item(s)\n${rows.join("\n")}${arr.length > 20 ? `\n… ${arr.length - 20} more` : ""}\nmore: lu ${args.join(" ")}`;
   }
   const parts: string[] = [];
   const fields: [string, string[]][] = [
@@ -121,7 +124,9 @@ export function summarize(args: string[], json: unknown): string {
   let out = `lu ${verb}: ${parts.length ? parts.join(", ") : "ok"}`;
   if (err) out += `\n${err}`;
   if (next) out += `\nNext: ${next}`;
-  return out;
+  const extra = scalarLines(json).filter((l) => !out.includes(l.slice(l.indexOf(": ") + 2)));
+  if (extra.length) out += `\n${extra.join("\n")}`;
+  return `${out}\nmore: lu ${args.join(" ")}`;
 }
 
 // ---------- plan approve gate ----------
@@ -381,10 +386,10 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
       let args = stripHumanFlags(rawArgs);
       if (!args.length) return text("lu with no arguments is forbidden here. Try lu_runtime {args:[\"home\"]}.", {}, true);
       const rule = runtimeRule(args);
-      if (!rule) {
-        return text(`\`lu ${args.join(" ")}\` is not an allowlisted runtime verb. Read-only verbs include health, home, board, plan show, run list/show/events.`, {}, true);
-      }
+      if (!rule) return text(usageProblem(args)!, { refused: "not-allowlisted" }, true);
       if (rule.forbidden) return text(`Refused: \`lu ${verbWords(args).join(" ")}\` is never callable by the agent: ${rule.forbidden}`, { forbidden: rule.forbidden }, true);
+      const misuse = usageProblem(args);
+      if (misuse) return text(misuse, { refused: "usage" }, true);
       const { verb, rest } = parseRuntimeArgs(args);
       if (verb[0] === "scout" && args.includes("--follow")) {
         return text(

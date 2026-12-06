@@ -16,6 +16,9 @@ import { Text } from "@earendil-works/pi-tui";
 import type { RuntimeClient } from "./runtime-client.ts";
 import type { LuunaHost } from "./host.ts";
 import { loadSettings } from "./settings.ts";
+import { isActiveState, isExecutingState, isWaitingState, shortId } from "./run-states.ts";
+
+export { isActiveState, isExecutingState, isWaitingState, shortId };
 import { execFile } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -25,6 +28,7 @@ const execFileP = promisify(execFile);
 
 export const RUN_ENTRY_TYPE = "luuna-run";
 export const WATCH_KEY = "luuna-runs";
+/** The runtime's run limit (approximate: it counts runs with a live executing task). */
 export const MAX_ACTIVE = 4;
 const HEALTH_EVERY = 6;
 
@@ -66,18 +70,15 @@ export interface RunWatcher {
   poll(): Promise<void>;
   /** Runs this watcher currently sees as active. */
   active(): WatchedRun[];
-  /** Run fn when fewer than MAX_ACTIVE runs are active. */
+  /** Runs this watcher sees executing (live worker); waiting runs are excluded. */
+  executing(): WatchedRun[];
+  /** Run fn when fewer than MAX_ACTIVE runs are executing. */
   enqueue<T>(fn: () => Promise<T>): Promise<T>;
   health(): { status?: string; build?: string; error?: string };
   /** Remember that a plan was approved by delegation, so its run's result card says so. */
   noteDelegation(plan: string, note: string): void;
 }
 
-const TERMINAL = new Set([
-  "succeeded", "success", "completed", "complete", "done", "published", "merged",
-  "failed", "failure", "error", "errored", "rejected", "blocked", "stopped", "aborted",
-  "cancelled", "canceled", "expired", "timed_out", "abandoned",
-]);
 const SUCCESS = new Set(["succeeded", "success", "completed", "complete", "done", "published", "merged"]);
 const CANCELLED = new Set(["cancelled", "canceled", "aborted", "stopped", "abandoned"]);
 
@@ -88,9 +89,6 @@ export function needsPerson(state: string): boolean {
   return NEEDS_PERSON.test(state);
 }
 
-export function isActiveState(state: string): boolean {
-  return !TERMINAL.has(state.toLowerCase());
-}
 
 export function outcomeOf(state: string): RunResultCard["outcome"] {
   const s = state.toLowerCase();
@@ -128,9 +126,6 @@ export function parseRuns(json: unknown): WatchedRun[] {
   return out;
 }
 
-export function shortId(id: string): string {
-  return id.length > 12 ? id.slice(0, 12) : id;
-}
 
 function age(createdAt: string | undefined, now: number): string {
   const t = createdAt ? Date.parse(createdAt) : NaN;
@@ -149,10 +144,32 @@ export function runLine(now: number) {
       .join("  ");
 }
 
+/** Executing runs first, then waiting ones, then finished; newest first within each group. */
+export function byExecuting(runs: WatchedRun[]): WatchedRun[] {
+  const t = (r: WatchedRun) => Date.parse(r.createdAt ?? "") || 0;
+  const rank = (r: WatchedRun) => (isExecutingState(r.state) ? 0 : isActiveState(r.state) ? 1 : 2);
+  return [...runs].sort((a, b) => rank(a) - rank(b) || t(b) - t(a));
+}
+
 export function statusText(runs: WatchedRun[]): string | undefined {
   if (!runs.length) return undefined;
-  const states = [...new Set(runs.map((r) => r.state))].join(", ");
-  return `${runs.length} run${runs.length === 1 ? "" : "s"} · ${states}`;
+  const exec = runs.filter((r) => isExecutingState(r.state));
+  const waiting = runs.filter((r) => isWaitingState(r.state));
+  const states = [...new Set(exec.map((r) => r.state))].join(", ");
+  return `${exec.length} executing${states ? ` (${states})` : ""} · ${waiting.length} waiting`;
+}
+
+/** Widget lines: executing runs, then the waiting runs under their own heading. */
+export function widgetLines(runs: WatchedRun[], now: number): string[] | undefined {
+  const exec = byExecuting(runs.filter((r) => isExecutingState(r.state)));
+  const waiting = byExecuting(runs.filter((r) => isWaitingState(r.state)));
+  if (!exec.length && !waiting.length) return undefined;
+  const lines = exec.map(runLine(now));
+  if (waiting.length) {
+    lines.push(`waiting (${waiting.length}):`, ...waiting.slice(0, 5).map((r) => `  ${runLine(now)(r)}`));
+    if (waiting.length > 5) lines.push(`  ... ${waiting.length - 5} more; /luuna-runs`);
+  }
+  return lines;
 }
 
 export function cardLines(card: RunResultCard): string[] {
@@ -190,6 +207,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
   let flagged = new Set<string>();
 
   const activeRuns = () => [...known.values()];
+  const executingRuns = () => activeRuns().filter((r) => isExecutingState(r.state));
 
   /** UI calls on a ctx that Pi has replaced (reload, session switch; Pi >= 0.69 throws) stop the watcher. */
   function ui(fn: (c: ExtensionContext) => void) {
@@ -206,14 +224,14 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     ui((c) => {
     const runs = activeRuns();
     const t = now();
-    c.ui.setWidget(WATCH_KEY, runs.length ? runs.map(runLine(t)) : undefined);
+    c.ui.setWidget(WATCH_KEY, widgetLines(runs, t));
     c.ui.setStatus(WATCH_KEY, statusText(runs));
     });
   }
 
   function release() {
     // Release at most as many waiters as there are free slots; each re-checks after its run starts.
-    let free = MAX_ACTIVE - known.size - reserved;
+    let free = MAX_ACTIVE - executingRuns().length - reserved;
     while (waiters.length && free-- > 0) waiters.shift()!.resolve();
   }
 
@@ -343,10 +361,11 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     },
     poll: () => pollOnce(),
     active: activeRuns,
+    executing: executingRuns,
     health: () => healthInfo,
     noteDelegation: (plan, note) => void delegations.set(plan, note),
     async enqueue(fn) {
-      while (known.size + reserved >= MAX_ACTIVE) {
+      while (executingRuns().length + reserved >= MAX_ACTIVE) {
         await new Promise<void>((resolve, reject) => waiters.push({ resolve, reject }));
       }
       reserved++;
@@ -386,6 +405,11 @@ export async function mainCheckout(cwd: string): Promise<string | undefined> {
   }
 }
 
+/** What the project lookup needs: only run() and its JSON. */
+export interface ProjectLookupClient {
+  run(args: string[], opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ json?: unknown }>;
+}
+
 const projectCache = new Map<string, Promise<string | undefined>>();
 
 /** Forget cached project ids (session_start of a new session; tests). */
@@ -399,7 +423,7 @@ export function clearProjectCache(): void {
  * repository local_path (realpath) is this checkout's main checkout. Cached per cwd until
  * clearProjectCache(). Undefined when nothing matches; callers then show every run.
  */
-export function resolveProjectId(client: RuntimeClient, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
+export function resolveProjectId(client: ProjectLookupClient, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
   let hit = projectCache.get(cwd);
   if (!hit) {
     hit = lookupProject(client, cwd, signal);
@@ -412,7 +436,7 @@ export function resolveProjectId(client: RuntimeClient, cwd: string, signal?: Ab
   return hit;
 }
 
-async function lookupProject(client: RuntimeClient, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
+async function lookupProject(client: ProjectLookupClient, cwd: string, signal?: AbortSignal): Promise<string | undefined> {
   try {
     const root = await mainCheckout(cwd);
     if (!root) return undefined;
@@ -474,14 +498,14 @@ export function createRuntimeWatch(pi: ExtensionAPI, host: LuunaHost): { start(c
 
 export const RUNS_COMMAND = "luuna-runs";
 
-/** The /luuna-runs text: this project's runs, active first, newest first within each group. */
+/** The /luuna-runs text: this project's runs, executing first, then waiting, then finished; newest first within each. */
 export function runsListing(runs: WatchedRun[], now: number, max = 30): string {
   if (!runs.length) return "No runtime runs for this project.";
-  const t = (r: WatchedRun) => Date.parse(r.createdAt ?? "") || 0;
-  const sorted = [...runs].sort((a, b) => Number(isActiveState(b.state)) - Number(isActiveState(a.state)) || t(b) - t(a));
-  const active = sorted.filter((r) => isActiveState(r.state)).length;
-  const lines = [`${active} active of ${runs.length} run(s) (id  kind  ticket  state  age  cost):`];
-  for (const r of sorted.slice(0, max)) lines.push(`${isActiveState(r.state) ? "*" : " "} ${runLine(now)(r)}`);
+  const sorted = byExecuting(runs);
+  const exec = sorted.filter((r) => isExecutingState(r.state)).length;
+  const waiting = sorted.filter((r) => isWaitingState(r.state)).length;
+  const lines = [`${exec} executing, ${waiting} waiting, of ${runs.length} run(s) (* executing, ~ waiting; id  kind  ticket  state  age  cost):`];
+  for (const r of sorted.slice(0, max)) lines.push(`${isExecutingState(r.state) ? "*" : isWaitingState(r.state) ? "~" : " "} ${runLine(now)(r)}`);
   if (sorted.length > max) lines.push(`... ${sorted.length - max} more; see lu_runtime run list.`);
   return lines.join("\n");
 }
@@ -490,7 +514,7 @@ export function runsListing(runs: WatchedRun[], now: number, max = 30): string {
 export function registerRunsCommand(pi: ExtensionAPI, host: LuunaHost, opts: { write?: (t: string) => void; now?: () => number } = {}): void {
   const write = opts.write ?? ((text: string) => void process.stderr.write(`${text}\n`));
   pi.registerCommand(RUNS_COMMAND, {
-    description: "List this project's Luuna runtime runs, active first",
+    description: "List this project's Luuna runtime runs, executing first",
     handler: async (_args, ctx) => {
       const tell = (text: string, level: "info" | "warning" | "error") => (ctx.hasUI ? ctx.ui.notify(text, level) : write(`luuna: ${text}`));
       const client = host.runtime?.();

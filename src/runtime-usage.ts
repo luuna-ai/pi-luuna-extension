@@ -1,0 +1,112 @@
+/**
+ * Usage forms of the allowlisted runtime verbs, with their real argument order, so a refused or
+ * malformed call (live trial: `approval-policy show <project>`) gets the closest valid forms back
+ * instead of a guess. `<x>` is required, `[x]` optional, `...` any number. Verbs whose arguments are
+ * not listed here are not arity-checked.
+ */
+import { parseRuntimeArgs, runtimeRule } from "./runtime-client.ts";
+
+export const RUNTIME_USAGE: Record<string, string> = {
+  health: "health",
+  doctor: "doctor ...",
+  home: "home ...",
+  board: "board ...",
+  projects: "projects",
+  project: "project <project>",
+  baselines: "baselines <project>",
+  baseline: "baseline <project>",
+  "show-ticket": "show-ticket <ticket>",
+  scouting: "scouting <scouting-id>",
+  "scouting-cancel": "scouting-cancel <scouting-id>",
+  "approval-policy": "approval-policy <project>",
+  "approve-policy": "approve-policy <plan>",
+  publication: "publication <run>",
+  publish: "publish <run>",
+  scout: "scout <ticket>",
+  "tickets list": "tickets list ...",
+  "tickets show": "tickets show <ticket>",
+  "tickets source": "tickets source <ticket>",
+  "tickets adopt": "tickets adopt <issue|all>",
+  "tickets create": "tickets create ...",
+  "plan show": "plan show <plan>",
+  "plan list": "plan list ...",
+  "plan create": "plan create ...",
+  "plan approve": "plan approve <plan> --hands-off",
+  "run list": "run list ...",
+  "run show": "run show <run>",
+  "run events": "run events <run>",
+  "run audit": "run audit <run>",
+  "run candidate": "run candidate <run>",
+  "run diff": "run diff <run>",
+  "run tasks": "run tasks <run>",
+  "run attempts": "run attempts <run>",
+  "run worktrees": "run worktrees <run>",
+  "run artifact": "run artifact <run> <name>",
+  "run follow": "run follow <run>",
+  "run validate": "run validate <run>",
+  "run repair": "run repair <run>",
+  "run implement": "run implement <plan>",
+  "run cancel": "run cancel <run>",
+};
+
+/** [min, max] positional arguments after the verb, or undefined when not checked. */
+function arity(usage: string): [number, number] | undefined {
+  const parts = usage.split(" ").filter((p) => /^[<[]|^\.\.\.$/.test(p));
+  if (parts.includes("...")) return undefined;
+  const req = parts.filter((p) => p.startsWith("<")).length;
+  return [req, parts.length];
+}
+
+function distance(a: string, b: string): number {
+  const d = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = d[0]!;
+    d[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const t = d[j]!;
+      d[j] = Math.min(d[j]! + 1, d[j - 1]! + 1, prev + (a[i - 1] === b[j - 1] ? 0 : 1));
+      prev = t;
+    }
+  }
+  return d[b.length]!;
+}
+
+/** Up to `n` usage forms closest to the words given (shared words first, then spelling). */
+export function closestUsages(words: string[], n = 4): string[] {
+  const ws = words.slice(0, 3).map((w) => w.toLowerCase());
+  const score = (key: string) => {
+    const kws = key.split(" ");
+    // A word or a hyphen part shared ("policy" in approval-policy) counts as shared.
+    const shared = kws.filter((k) => ws.includes(k) || k.split("-").some((part) => part.length > 3 && ws.includes(part))).length;
+    const spell = Math.min(...kws.flatMap((k) => ws.map((w) => distance(k, w) / Math.max(k.length, w.length))));
+    return (kws[0] === ws[0] ? -2 : 0) - shared + spell;
+  };
+  return Object.keys(RUNTIME_USAGE)
+    .map((k) => [k, score(k)] as const)
+    .sort((a, b) => a[1] - b[1])
+    .slice(0, n)
+    .map(([k]) => RUNTIME_USAGE[k]!);
+}
+
+/**
+ * Why these args are not a valid runtime call, with the closest valid forms; undefined when they
+ * look valid. Unknown verbs and wrong argument counts are reported; forbidden verbs are left to the
+ * allowlist's own message.
+ */
+export function usageProblem(args: string[]): string | undefined {
+  const { verb, rest } = parseRuntimeArgs(args);
+  const words = [...verb, ...rest];
+  const forms = () => `Closest valid forms: ${closestUsages(words).map((u) => `lu ${u}`).join(" · ")}`;
+  const rule = runtimeRule(args);
+  if (!rule) return `\`lu ${args.join(" ")}\` is not an allowlisted runtime verb. ${forms()}`;
+  if (rule.forbidden) return undefined;
+  const usage = RUNTIME_USAGE[verb.join(" ")];
+  const ar = usage ? arity(usage) : undefined;
+  if (!usage || !ar) return undefined;
+  // Only extra arguments are refused: some callers omit an optional project (`baselines --json`).
+  if (rest.length > ar[1]) {
+    const got = rest.length ? `got ${rest.length} argument(s) (${rest.join(" ")})` : "got none";
+    return `\`lu ${args.join(" ")}\`: usage is \`lu ${usage}\`; ${got}. ${forms()}`;
+  }
+  return undefined;
+}

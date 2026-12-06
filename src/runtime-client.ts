@@ -10,7 +10,8 @@ import { spawn } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { runLu } from "./lu.ts";
+import { GROUP_SPAWN, killChild, runLu } from "./lu.ts";
+import { isExecutingState } from "./run-states.ts";
 
 export type RuntimeVerbRule = {
   readOnly: boolean;
@@ -30,7 +31,7 @@ export interface RuntimeClient {
   run(args: string[], opts?: { signal?: AbortSignal; timeoutMs?: number }):
     Promise<{ ok: boolean; code: number; json?: unknown; stdout: string; stderr: string; timedOut?: boolean }>;
   follow(runId: string, onEvent: (e: RunEvent) => void,
-    opts: { signal: AbortSignal; after?: number }): Promise<{ ended: boolean; lastSeq: number }>;
+    opts: { signal: AbortSignal; after?: number; idleMs?: number }): Promise<{ ended: boolean; lastSeq: number }>;
 }
 
 const R: RuntimeVerbRule = { readOnly: true };
@@ -198,7 +199,15 @@ export function parseFollowLine(line: string):
   return undefined;
 }
 
-const TERMINAL_KINDS = /^run\.(completed|failed|cancelled|canceled|abandoned)$/;
+/**
+ * Events after which following is over for our purposes. The runtime's stream does not close on all of
+ * them: a hands-off run that opened its PR stays `reviewed`, and `lu run follow` then waits forever.
+ */
+export const FOLLOW_END_KINDS = /^(run\.(completed|failed|cancelled|canceled|abandoned|interrupted)|publication\.(pr_opened|published)|workflow\.hands_off_stopped)$/;
+/** No event for this long: ask `run show`; a run that is not executing ends the follow. */
+export const FOLLOW_IDLE_MS = 15_000;
+/** A run already settled when following started: return once its replayed history goes quiet this long. */
+export const FOLLOW_REPLAY_QUIET_MS = 500;
 
 export function createRuntimeClient(opts: { cwd: string; luBin?: string; env?: NodeJS.ProcessEnv }): RuntimeClient {
   const baseEnv = opts.env ?? process.env;
@@ -242,27 +251,75 @@ export function createRuntimeClient(opts: { cwd: string; luBin?: string; env?: N
       if (!bin) return Promise.reject(new Error(problem));
       const args = ["run", "follow", runId, "--after", String(lastSeq), "--json"];
       if (o.signal.aborted) return Promise.resolve({ ended: false, lastSeq });
+      const idleMs = o.idleMs ?? FOLLOW_IDLE_MS;
       return new Promise((resolveP, reject) => {
-        const child = spawn(bin, args, { cwd: opts.cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+        const child = spawn(bin, args, { cwd: opts.cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, ...GROUP_SPAWN });
         let ended = false;
+        let done = false;
         let buf = "";
         let stderr = "";
+        /** Set when `run show` says the run is not executing: the stream is only replaying history. */
+        let settledState: string | undefined;
+        let idle: ReturnType<typeof setTimeout> | undefined;
+        const showCtl = new AbortController();
+        // Resolve once, then stop the child without waiting for its close (it may never close).
+        const finish = (result: { ended: boolean; lastSeq: number } | Error) => {
+          if (done) return;
+          done = true;
+          clearTimeout(idle);
+          showCtl.abort();
+          o.signal.removeEventListener("abort", onAbort);
+          killChild(child);
+          if (result instanceof Error) reject(result);
+          else resolveP(result);
+        };
+        const settledNow = (state: unknown) => typeof state === "string" && !!state && !isExecutingState(state);
+        const check = async () => {
+          if (done) return;
+          if (settledState !== undefined) return finish({ ended: true, lastSeq });
+          const r = await client.run(["run", "show", runId, "--json"], { signal: showCtl.signal, timeoutMs: 15_000 }).catch(() => undefined);
+          if (done) return;
+          const state = (r?.json as any)?.state ?? (r?.json as any)?.status;
+          if (r?.ok && settledNow(state)) return finish({ ended: true, lastSeq });
+          arm();
+        };
+        // After an event (or none) for the quiet period: a settled run ends; a live one keeps following.
+        const arm = () => {
+          clearTimeout(idle);
+          if (done) return;
+          idle = setTimeout(() => void check(), settledState !== undefined ? FOLLOW_REPLAY_QUIET_MS : idleMs);
+          idle.unref?.();
+        };
         const handle = (line: string) => {
-          if (!line.trim()) return;
+          if (done || !line.trim()) return;
           const p = parseFollowLine(line);
           if (!p) return;
           if ("event" in p) {
             if (p.event.seq <= lastSeq) return;
             lastSeq = p.event.seq;
-            if (TERMINAL_KINDS.test(p.event.kind)) ended = true;
             onEvent(p.event);
+            if (FOLLOW_END_KINDS.test(p.event.kind)) {
+              ended = true;
+              return finish({ ended: true, lastSeq });
+            }
+            arm();
           } else {
             ended = true;
             lastSeq = Math.max(lastSeq, p.end.lastSeq);
+            finish({ ended: true, lastSeq });
           }
         };
-        const onAbort = () => child.kill("SIGTERM");
+        const onAbort = () => finish({ ended: false, lastSeq });
         o.signal.addEventListener("abort", onAbort, { once: true });
+        // Already settled (e.g. `reviewed` after its PR opened)? Then replay the history and return.
+        void client.run(["run", "show", runId, "--json"], { signal: showCtl.signal, timeoutMs: 15_000 }).then((r) => {
+          const state = (r.json as any)?.state ?? (r.json as any)?.status;
+          if (!done && r.ok && settledNow(state)) {
+            settledState = state;
+            arm();
+          }
+        }, () => {});
+        arm();
         child.stdout.setEncoding("utf8").on("data", (d: string) => {
           buf += d;
           let i;
@@ -272,19 +329,17 @@ export function createRuntimeClient(opts: { cwd: string; luBin?: string; env?: N
           }
         });
         child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
-        child.on("error", (e) => {
-          o.signal.removeEventListener("abort", onAbort);
-          reject(e);
-        });
+        child.on("error", (e) => finish(e));
         child.on("close", (code) => {
-          o.signal.removeEventListener("abort", onAbort);
+          if (done) return;
           handle(buf);
-          if (o.signal.aborted) return resolveP({ ended, lastSeq });
+          if (done) return;
+          if (o.signal.aborted) return finish({ ended, lastSeq });
           if (code !== 0 && !ended) {
-            return reject(new Error(`lu run follow ${runId} exited ${code}: ${stderr.trim().slice(0, 2000)}`
+            return finish(new Error(`lu run follow ${runId} exited ${code}: ${stderr.trim().slice(0, 2000)}`
               + `\nResume with: lu run follow ${runId} --after ${lastSeq} --json`));
           }
-          resolveP({ ended, lastSeq });
+          finish({ ended, lastSeq });
         });
       });
     },

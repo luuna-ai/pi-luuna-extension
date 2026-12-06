@@ -106,15 +106,15 @@ test("runtime mode: footer, context, bash guard and host.run", { skip: !LU && "l
       const probes = fake.envs().filter((e) => e.args[0] === "health");
       assert.ok(probes.length > 0);
       for (const e of probes) assert.equal(e.noAutoStart, "1");
-      await until(() => /1 run /.test(f.status.get("luuna") ?? ""));
+      await until(() => /1 executing /.test(f.status.get("luuna") ?? ""));
       await host.refresh(ctx);
-      await until(() => /1 run /.test(f.status.get("luuna") ?? ""));
-      assert.match(f.status.get("luuna") ?? "", /^luuna · .+ · runtime feedface · 1 run · /);
+      await until(() => /1 executing /.test(f.status.get("luuna") ?? ""));
+      assert.match(f.status.get("luuna") ?? "", /^luuna · .+ · runtime feedface · 1 executing · /);
 
       const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
       await f.emit("before_agent_start", event, ctx);
       assert.match(event.systemPromptOptions.sections.luuna ?? "", /Runtime mode \(autonomy full\)[\s\S]*Never stop to ask[\s\S]*luuna-runtime skill[\s\S]*Preflight warnings:/);
-      assert.ok(host.warnings!().some((w) => /1 active run/.test(w)), host.warnings!().join("\n"));
+      assert.ok(host.warnings!().some((w) => /1 run\(s\) executing/.test(w)), host.warnings!().join("\n"));
 
       assert.equal(await f.emit("tool_call", bash("lu run list --json"), ctx), undefined);
       const approve = await f.emit("tool_call", bash("lu plan approve plan-1 --hands-off"), ctx);

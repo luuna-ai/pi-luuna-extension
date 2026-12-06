@@ -54,7 +54,7 @@ test("sends adopt instructions with preflight warnings", async () => {
   assert.match(text, /--timeout 1800/);
   assert.match(text, /file every refusal, stall or surprise with lu_runtime dogfood/);
   assert.match(text, /baseline is failed/);
-  assert.match(text, /4 runs are active/);
+  assert.match(text, /4 runs are executing; the runtime may refuse another \(limit about 4\)/);
 });
 
 test("runtime ticket ids skip adopt", () => {

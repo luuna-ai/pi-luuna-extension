@@ -99,7 +99,7 @@ The person has `/luuna-ship <id>`, `/luuna-runs` (the run list) and `/luuna` →
 - **No passing baseline.** Implementation or `require_passing_baseline` is refused. →
   `["baselines"]`, then `["baseline"]` (costs) at the plan's base. **Do not edit the checkout
   while a baseline runs**; it fails if the checkout changes.
-- **Four active runs** ("already has four active runs"). → Count first with `["run","list"]`; wait
+- **Four executing runs** ("already has four active runs"). → Count only executing states (running, validating, ...; not plan_ready, approved, reviewed, testing_blocked) with `["run","list"]`; wait
   for one to settle (the extension queues a fifth). Never cancel another session's run for room.
 - **Off the default branch.** Plan creation is refused; plans bind to HEAD walked back past
   `.luuna/`-only commits, which must be on the default branch. → Work from the default branch.

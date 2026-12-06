@@ -63,7 +63,7 @@ test("follow streams events, ends, and resumes after a sequence", async () => {
   const more: RunEvent[] = [];
   await c.follow(FAKE_RUN_ID, (e) => more.push(e), { signal: new AbortController().signal, after: 3 });
   assert.deepEqual(more.map((e) => e.seq), [4, 5]);
-  assert.deepEqual(fake.calls().at(-1), ["run", "follow", FAKE_RUN_ID, "--after", "3", "--json"]);
+  assert.deepEqual(fake.calls().filter((c) => c[1] === "follow").at(-1), ["run", "follow", FAKE_RUN_ID, "--after", "3", "--json"]);
   await assert.rejects(c.follow("nope", () => {}, { signal: new AbortController().signal }), /Resume with/);
 });
 

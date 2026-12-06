@@ -41,7 +41,7 @@ const settings = (wakeAgent = false) => () => ({ intervalMs: 600_000, wakeAgent 
 test("parseRuns tolerates shapes", () => {
   assert.equal(parseRuns([{ run_id: "r1", status: "running" }])[0]!.kind, "run");
   assert.deepEqual(parseRuns({ nope: 1 }), []);
-  assert.equal(statusText(parseRuns([{ id: "a", state: "validating" }, { id: "b", state: "validating" }])), "2 runs · validating");
+  assert.equal(statusText(parseRuns([{ id: "a", state: "validating" }, { id: "b", state: "validating" }])), "2 executing (validating) · 0 waiting");
 });
 
 test("no polling before start; shows active runs; settles a published run with its PR", async () => {
@@ -59,8 +59,8 @@ test("no polling before start; shows active runs; settles a published run with i
   w.start(f.pi, f.ctx);
   await w.poll();
   assert.equal(w.active().length, 1);
-  assert.equal(f.ui.status.get(WATCH_KEY), "1 run · validating");
-  assert.match(f.ui.widgets.get(WATCH_KEY)[0], /run_01234567.*implement.*validating/);
+  assert.equal(f.ui.status.get(WATCH_KEY), "1 executing (validating) · 0 waiting");
+  assert.match(f.ui.widgets.get(WATCH_KEY)[0], /run_0123.*implement.*validating/);
   s.runs[0]!.state = "published";
   await w.poll();
   assert.equal(f.entries.length, 1);

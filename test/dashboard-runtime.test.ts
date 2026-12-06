@@ -75,7 +75,7 @@ test("home shows runtime health, build hash and active runs; u opens runs", () =
   const home = buildView({ screen: "home" }, d, PLAIN);
   const body = home.body.join("\n");
   assert.match(body, /Runtime\s+ok · build abcdef01/);
-  assert.match(body, /Runs\s+1 active · 2 in this project/);
+  assert.match(body, /Runs\s+1 executing · 0 waiting · 2 in this project/);
   assert.ok(home.rows.some((r) => r.label === "Runs"));
   const step = handleKey(startNav(), home, "u");
   assert.equal(current(step.nav).route.screen, "runs");
