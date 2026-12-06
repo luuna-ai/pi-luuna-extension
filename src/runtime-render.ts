@@ -5,7 +5,7 @@
  */
 import { parseRuntimeArgs } from "./runtime-client.ts";
 import {
-  ICON, type Card, type PhaseState, type Th, badge, bullets, cardText, clip, columns, duration, failureLines, money, phaseBar, progressBar, relTime, section, shortId, shortenIds, stateLook, tree, waitingFor,
+  ICON, type Card, type PhaseState, type Th, badge, bullets, cardText, clip, columns, duration, failureLines, money, phaseBar, progressBar, relTime, section, shortId, shortenIds, stateLook, tree, waitingFor, wrap,
 } from "./render.ts";
 
 type J = Record<string, any>;
@@ -73,44 +73,99 @@ function windowed(rows: string[], v: ResultView, th: Th, max = 5): string[] {
   return [...rows.slice(0, max), th.fg("dim", `… ${rows.length - max} more${v.hint ? ` (${v.hint})` : ""}`)];
 }
 
+/** One check out of the runtime's stop reason. */
+export interface CheckLine {
+  name: string;
+  state: string;
+  detail?: string;
+}
+
+/**
+ * The runtime's long stop reason, split: "npm-ci: Failed (exit code 1); npm-test: Blocked (missing
+ * dependency x). Install the dependency and rerun." -> one row per check, and the remaining sentences.
+ */
+export function splitReason(reason: string): { checks: CheckLine[]; rest: string } {
+  const checks: CheckLine[] = [];
+  const rest: string[] = [];
+  const text = reason.replace(/^stopped:\s*/i, "");
+  for (const part of text.split(/;\s+/)) {
+    const m = /^\s*(?:check\s+)?([\w./@-]+):\s*([A-Za-z_ ]+?)(?:\s*\(([^)]*)\))?(?:[.:]\s*(.*))?$/s.exec(part);
+    if (m && /^(fail|block|pass|error|timed|skip|cancel|succeed)/i.test(m[2]!)) {
+      checks.push({ name: m[1]!, state: m[2]!.trim().toLowerCase().replace(/ /g, "_"), detail: m[3]?.replace(/exit code/i, "exit") });
+      if (m[4]) rest.push(m[4]);
+    } else rest.push(part);
+  }
+  return { checks, rest: rest.join("; ").trim() };
+}
+
+function checkRow(c: { name: string; state: string; detail?: string; ms?: number }, th: Th): string[] {
+  const l = stateLook(c.state);
+  const short = c.detail ? clip(shortenIds(c.detail), 60) : "";
+  const label = /block/.test(c.state) && short ? `${l.label}: ${short}` : short ? `${l.label} (${short})` : l.label;
+  // The duration rides with the label: a separate column would sit past the longest reason and get cut.
+  return [th.fg(l.color, l.icon), th.fg("text", c.name), th.fg(l.color, label) + (c.ms ? th.fg("dim", ` ${duration(c.ms)}`) : "")];
+}
+
+/** The first sentence of the runtime's remediation, for the "fix:" line. */
+const firstSentence = (s: string) => shortenIds(s).split(/(?<=\.)\s+/)[0]!.replace(/\.$/, "");
+
 function followCard(st: J, v: ResultView, th: Th): Card {
   const phases = o(st.phases) as Record<string, PhaseState>;
   const shown = SHOWN_PHASES(phases);
-  const failed = shown.some(([, p]) => p === "failed") || !!st.stopped;
+  const kind = (s(st.kind) ?? "").toLowerCase();
+  const isWorkflow = !kind || /workflow|implement|ticket/.test(kind);
+  const failed = shown.some(([, p]) => p === "failed") || !!st.stopped || Object.values(o(st.checks)).some((c: any) => stateLook(c.status).color === "error");
   const active = shown.some(([, p]) => p === "active");
   const done = shown.filter(([, p]) => p === "done").length;
-  const allDone = done === shown.length && shown.length > 0;
+  const allDone = isWorkflow ? done === shown.length && shown.length > 0 : true;
   const state = failed ? "failed" : v.isPartial || active ? "running" : v.details.ended === false ? "paused" : allDone ? "succeeded" : "waiting";
   const look = stateLook(state);
   const run = shortId(s(st.run) ?? "?");
   const meta = [st.elapsedMs ? duration(st.elapsedMs) : "", typeof st.costUsd === "number" ? money(st.costUsd) : ""].filter(Boolean).join(" · ");
-  const head = `${th.fg(look.color, look.icon)} ${th.fg("accent", th.bold(`run ${run}`))} ${th.fg(look.color, v.isPartial ? "following" : look.label)}${meta ? ` ${th.fg("dim", meta)}` : ""}`;
+  const title = `${kind && !isWorkflow ? kind : "run"} ${run}`;
+  const head = `${th.fg(look.color, look.icon)} ${th.fg("accent", th.bold(title))} ${th.fg(look.color, v.isPartial ? "following" : look.label)}${meta ? ` ${th.fg("dim", meta)}` : ""}`;
   const body: string[] = [];
-  if (v.expanded) {
-    body.push(
-      ...tree(
-        shown.map(([p, ps]) => {
-          const [mark, color] = ps === "done" ? [ICON.success, "success"] : ps === "failed" ? [ICON.failed, "error"] : ps === "active" ? [ICON.executing, "accent"] : [ICON.pending, "dim"];
-          return `${th.fg(color, mark)} ${th.fg(ps === "pending" ? "dim" : "text", p)}`;
-        }),
-        th,
-      ),
-    );
-  } else body.push(phaseBar(phases, th));
-  body.push(progressBar(done, shown.length, th));
+  const reason = s(st.stopped);
+  const split = reason ? splitReason(reason) : { checks: [], rest: "" };
+  // Checks: from events, then any the stop reason names that no event did.
+  const checks = new Map<string, { name: string; state: string; detail?: string; ms?: number }>();
+  for (const [name, c] of Object.entries(o(st.checks))) checks.set(name, { name, state: s(c.status) ?? "?", detail: s(c.reason), ms: c.ms });
+  for (const c of split.checks) checks.set(c.name, { ...checks.get(c.name), ...c, ms: checks.get(c.name)?.ms });
+  const scouts = Object.entries(o(st.scouts)).map(([area, sc]: [string, any]) => ({ name: area, state: s(sc.state) ?? "?", detail: s(sc.reason) }));
+  let foot: string;
+  if (isWorkflow) {
+    body.push(...(v.expanded ? tree(shown.map(([p, ps]) => phaseRow(p, ps, th)), th) : [phaseBar(phases, th)]));
+    body.push(progressBar(done, shown.length, th));
+    if (checks.size) body.push(section("Checks"), ...windowed(tree(columns([...checks.values()].map((c) => checkRow(c, th)), 1), th), v, th, 6));
+    foot = `${done}/${shown.length} phases`;
+  } else if (/scout|explor/.test(kind)) {
+    const ok = scouts.filter((c) => stateLook(c.state).color === "success").length;
+    body.push(...(scouts.length ? windowed(tree(columns(scouts.map((c) => checkRow(c, th)), 1), th), v, th) : [th.fg("dim", v.isPartial ? "scouts running…" : "no scout results seen")]));
+    foot = `${ok}/${scouts.length} scouts`;
+  } else {
+    const list = [...checks.values()];
+    const passed = list.filter((c) => stateLook(c.state).color === "success").length;
+    body.push(...(list.length ? windowed(tree(columns(list.map((c) => checkRow(c, th)), 1), th), v, th, 8) : [th.fg("dim", v.isPartial ? "checks running…" : "no check results seen")]));
+    foot = `${passed}/${list.length} passed`;
+  }
   const pr = s(v.details.pr);
   if (pr) body.push(`${th.fg("success", ICON.pr)} ${th.fg("accent", pr)} ${th.fg("dim", "(merge is yours)")}`);
-  if (st.stopped || st.failedCheck) {
-    const fc = o(st.failedCheck);
-    body.push(...failureLines({ headline: fc.name ? `${fc.name} failed` : `stopped: ${s(st.stopped) ?? "a check failed"}`, why: fc.name ? s(st.stopped) : undefined }, th));
-  }
+  if (reason && !split.checks.length) body.push(...failureLines({ headline: `stopped: ${split.rest || reason}` }, th).map((l) => clip(l, 200)));
+  const fixText = s(st.remediation) ?? (split.checks.length ? split.rest : "");
+  if (fixText) body.push(`${th.fg("muted", "fix:")} ${th.fg("dim", clip(firstSentence(fixText), 120))}`);
+  if (v.expanded && fixText && fixText.length > firstSentence(fixText).length + 2) body.push(...wrap(shortenIds(fixText), 100).map((l) => th.fg("dim", l)));
   if (v.expanded && st.last) body.push(th.fg("dim", `last event: ${st.last} (${st.events ?? 0} events)`));
   if (v.expanded && !v.isPartial) {
     const tail = v.text.split("\n").filter((l) => l && !/^(run \S+$|\[.\] |last event: )/.test(l));
     if (tail.length) body.push(section("Output"), ...tail.slice(0, 40).map((l) => th.fg("dim", shortenIds(l))));
   }
-  const foot = [`${done}/${shown.length} phases`, v.isPartial ? (v.hint ?? "") : `lu run audit ${run}`].filter(Boolean).join(" · ");
+  foot = [foot, v.isPartial ? (v.hint ?? "") : `lu run audit ${run}`].filter(Boolean).join(" · ");
   return { head, body, foot, tone: failed ? "error" : "normal" };
+}
+
+function phaseRow(p: string, ps: PhaseState, th: Th): string {
+  const [mark, color] = ps === "done" ? [ICON.success, "success"] : ps === "failed" ? [ICON.failed, "error"] : ps === "active" ? [ICON.executing, "accent"] : [ICON.pending, "dim"];
+  return `${th.fg(color, mark)} ${th.fg(ps === "pending" ? "dim" : "text", p)}`;
 }
 
 function runListCard(list: J[], v: ResultView, th: Th): Card {
@@ -240,7 +295,21 @@ export function resultCard(v: ResultView, th: Th): Card {
     return bare(`${th.fg("warning", ICON.bug)} ${th.fg("muted", "filed")} ${th.fg("accent", s(d.id)!)} ${th.fg("dim", ICON.dot)} ${clip(title, 90)}`);
   }
   if (v.isPartial) return bare(th.fg("dim", `${ICON.executing} working…`));
-  if (v.isError) {
+  const refused = s(d.refused);
+  if (refused && ["not-allowlisted", "usage", "run-kind", "scout-follow"].includes(refused)) {
+    const lines = v.text.split("\n").filter(Boolean);
+    const retry = lines.find((l) => l.startsWith("retry: "));
+    const headline = firstSentence(lines[0] ?? "refused").replace(/`/g, "");
+    let fix: string | undefined;
+    try {
+      fix = retry ? `lu ${(JSON.parse(retry.slice(7)).args as string[]).map(shortArg).join(" ")}` : undefined;
+    } catch {
+      fix = undefined;
+    }
+    const body = v.expanded ? lines.slice(1).filter((l) => l !== retry).map((l) => th.fg("dim", shortenIds(l))) : [];
+    return { head: `${th.fg("warning", ICON.warn)} ${th.fg("warning", "refused")} ${clip(shortenIds(headline), 100)}`, body, foot: fix ? `try: ${fix}` : undefined, tone: "normal", bare: !fix && !body.length };
+  }
+  if (v.isError || d.refused || d.forbidden) {
     const f = failureOf(v.text);
     const [head, ...why] = failureLines({ headline: f.headline, why: f.why }, th);
     const body = why.map((l) => l.replace(/^ {2}/, ""));
@@ -278,6 +347,7 @@ export function resultCard(v: ResultView, th: Th): Card {
     }
   }
   if (delegated) card = { ...card, bare: false, body: [delegated, ...card.body] };
+  if (typeof d.aliased === "string") card = { ...card, bare: false, body: [th.fg("dim", `${ICON.sep} ${shortenIds(d.aliased).replace(/`/g, "")}`), ...card.body] };
   if (v.expanded && !card.bare && !card.foot) card.foot = `full answer: lu ${args.map(shortArg).join(" ")}`;
   return card;
 }

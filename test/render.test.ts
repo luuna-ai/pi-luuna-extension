@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Frame, Lines, bullets, progressBar, phaseBar, plainTheme, relTime, shortenIds, stateLook, wrap, type Th } from "../src/render.ts";
-import { callLine, failureOf, resultCard, resultLines } from "../src/runtime-render.ts";
+import { callLine, failureOf, resultCard, resultLines, splitReason } from "../src/runtime-render.ts";
 import { cardLines, parseRuns, runsListing, widgetLines } from "../src/runtime-watch.ts";
 
 /** Tags colors so tests can see them: fg("error", "x") -> "<error>x</error>". */
@@ -112,7 +112,7 @@ test("candidate: a checks table", () => {
   assert.match(lines[0]!, /✗ candidate 11111111 failed plan 22222222/);
   assert.match(lines[1]!, /── Checks/);
   assert.match(lines[2]!, /├─ ✓\s+typecheck\s+passed\s+12s/);
-  assert.match(lines[3]!, /└─ ✗\s+npm-test\s+blocked\s+missing dependency/);
+  assert.match(lines[3]!, /└─ ⊘\s+npm-test\s+blocked\s+missing dependency/);
 });
 
 test("approval: policy is success, delegation is a marked warning", () => {
@@ -160,7 +160,8 @@ test("helpers: relTime, wrap, bullets, stateLook, width truncation", () => {
   assert.ok(wrap("a ".repeat(100), 20).every((l) => l.length <= 20));
   assert.deepEqual(bullets("One. Two; three. Four. Five.", 3), ["• One", "• Two", "• three", "… 2 more"]);
   assert.equal(stateLook("plan_ready").icon, "◌");
-  assert.equal(stateLook("testing_blocked").icon, "✗");
+  assert.equal(stateLook("testing_blocked").icon, "⊘");
+  assert.equal(stateLook("failed").icon, "✗");
   assert.equal(phaseBar({ scout: "done", repair: "pending", publish: "pending" }, plainTheme), "scout ✓ › publish ·");
   const out = new Lines(["x".repeat(200)]).render(40);
   assert.ok(out[0]!.length <= 40 + 10);
@@ -196,4 +197,66 @@ test("collapsed lists walk a window with the expand hint", () => {
   assert.ok(lines.some((l) => l.includes("… 3 more (ctrl+o to expand)")), lines.join("\n"));
   const all = resultLines({ text: "", details: { args: ["scouting", "scouting-1"], json }, expanded: true, isPartial: false }, plainTheme);
   assert.ok(all.some((l) => l.includes("└─ ✓ a7")));
+});
+
+test("U1: refusals never render with a check mark", () => {
+  const text = "`lu run scouting 41965dbf` is not an allowlisted runtime verb. Closest valid forms: lu scouting <scouting-id>.\nretry: {\"args\":[\"scouting\",\"41965dbf\"]}";
+  const card = resultCard({ text, details: { refused: "not-allowlisted" }, expanded: false, isPartial: false }, plainTheme);
+  assert.match(card.head, /^⚠ refused lu run scouting 41965dbf is not an allowlisted runtime verb/);
+  assert.equal(card.foot, "try: lu scouting 41965dbf");
+  // An error the host flags only through the render context is still an error.
+  const err = resultLines({ text: "something broke", details: {}, isError: true, expanded: false, isPartial: false }, plainTheme);
+  assert.match(err[0]!, /^✗ /);
+  for (const c of [card.head, ...err]) assert.doesNotMatch(c, /✓/);
+});
+
+test("U2: a baseline run shows its checks and real duration, not workflow phases", () => {
+  const phases = { scout: "pending", plan: "pending", implement: "pending", validate: "failed", review: "pending", repair: "pending", publish: "pending" };
+  const st = { run: RUN, kind: "baseline", phases, events: 4, elapsedMs: 95_000, checks: { typecheck: { status: "passed", ms: 12_000 }, "npm-test": { status: "failed", reason: "exit code 1", ms: 80_000 } } };
+  const lines = resultLines({ text: "", details: { state: st, ended: true }, expanded: false, isPartial: false }, plainTheme);
+  noUuid(lines);
+  assert.match(lines[0]!, /^✗ baseline 7ab93004 failed 1m35s/);
+  assert.ok(!lines.some((l) => /scout|implement|━/.test(l)), lines.join("\n"));
+  assert.match(lines[1]!, /├─ ✓\s+typecheck\s+passed\s+12s/);
+  assert.match(lines[2]!, /└─ ✗\s+npm-test\s+failed \(exit code 1\)\s+1m20s/);
+  const sc = resultLines({ text: "", details: { state: { run: RUN, kind: "scouting", phases, events: 2, scouts: { code: { state: "succeeded" }, risk: { state: "failed", reason: "touches ship gate" } } }, ended: true }, expanded: false, isPartial: false }, plainTheme);
+  assert.match(sc[1]!, /├─ ✓\s+code/);
+  assert.match(sc[2]!, /└─ ✗\s+risk\s+failed \(touches ship gate\)/);
+});
+
+test("U3: a long stop reason becomes one row per check plus one fix line", () => {
+  const reason = "npm-ci: Failed (exit code 1); npm-test: Blocked (missing dependency @earendil-works/pi-tui). Install the dependency in the recipe, then rerun the baseline. See the recipe docs for details.";
+  const split = splitReason(reason);
+  assert.deepEqual(split.checks.map((c) => [c.name, c.state, c.detail]), [["npm-ci", "failed", "exit 1"], ["npm-test", "blocked", "missing dependency @earendil-works/pi-tui"]]);
+  const phases = { scout: "pending", plan: "pending", implement: "pending", validate: "failed", review: "pending", repair: "pending", publish: "pending" };
+  const lines = resultLines({ text: "", details: { state: { run: RUN, kind: "baseline", phases, events: 3, stopped: reason }, ended: true }, expanded: false, isPartial: false }, plainTheme);
+  assert.match(lines[1]!, /├─ ✗\s+npm-ci\s+failed \(exit 1\)/);
+  assert.match(lines[2]!, /└─ ⊘\s+npm-test\s+blocked: missing dependency @earendil-works\/pi-tui/);
+  assert.equal(lines[3], "  fix: Install the dependency in the recipe, then rerun the baseline");
+  assert.ok(!lines.some((l) => l.includes("See the recipe docs")), "the rest is behind expand");
+});
+
+test("U5: common wrong forms map to the real verb; other refusals end with the exact retry", async () => {
+  const { aliasOf, usageProblem } = await import("../src/runtime-usage.ts");
+  assert.deepEqual(aliasOf(["run", "scouting", "41965dbf"])?.args, ["scouting", "41965dbf"]);
+  assert.match(aliasOf(["run", "scouting", "41965dbf"])!.note, /Ran `lu scouting 41965dbf`, the real form of `lu run scouting`/);
+  assert.deepEqual(aliasOf(["run", "baselines"])?.args, ["baselines"]);
+  assert.deepEqual(aliasOf(["approval-policy", "show", "luuna"])?.args, ["approval-policy", "luuna"]);
+  assert.deepEqual(aliasOf(["plan", "approve-policy", "p1"])?.args, ["approve-policy", "p1"]);
+  assert.equal(aliasOf(["scouting", "x"]), undefined, "valid calls are not aliased");
+  const refused = usageProblem(["scoutings", "41965dbf"])!;
+  const retry = refused.split("\n").at(-1)!;
+  assert.match(retry, /^retry: /);
+  assert.deepEqual(JSON.parse(retry.slice(7)), { args: ["scouting", "41965dbf"] });
+});
+
+test("U4: the widget cuts the title, never the state", () => {
+  const raw = [{ id: "workflow-040fab04-1111-2222-3333-444444444444", state: "plan_ready", metadata: { kind: "workflow", ticket_id: "t1" }, created_at: "2026-12-06T11:51:00Z" }];
+  const titles = new Map([["t1", "README: how to try a working copy of the extension from a checkout"]]);
+  for (const w of [60, 72, 90]) {
+    const lines = widgetLines(parseRuns(raw), NOW, plainTheme, titles, 5, w)!;
+    assert.ok(lines[1]!.length <= w, `${w}: ${lines[1]}`);
+    assert.match(lines[1]!, /plan ready, needs approval\s+9m$/, `${w}: ${lines[1]}`);
+    assert.match(lines[1]!, /README/);
+  }
 });

@@ -146,7 +146,7 @@ export function ticketLabel(ticket: string | undefined, titles?: Titles, max = 4
 }
 
 /** One run as cells: icon, short id, kind, ticket title, state (or what it waits for), age, cost. */
-export function runCells(r: WatchedRun, now: number, th: Th = plainTheme, titles?: Titles): string[] {
+export function runCells(r: WatchedRun, now: number, th: Th = plainTheme, titles?: Titles, titleMax = 48): string[] {
   const look = stateLook(r.state);
   const waiting = isWaitingState(r.state);
   const fade = (c: string, x: string) => th.fg(waiting ? "dim" : c, x);
@@ -154,7 +154,7 @@ export function runCells(r: WatchedRun, now: number, th: Th = plainTheme, titles
     th.fg(look.color, look.icon),
     fade("text", shortId(r.id)),
     fade("muted", r.kind),
-    fade("text", ticketLabel(r.ticket, titles) || "-"),
+    fade("text", ticketLabel(r.ticket, titles, titleMax) || "-"),
     th.fg(waiting ? "muted" : look.color, waiting ? waitingFor(r.state) : look.label),
     th.fg("dim", relTime(r.createdAt, now)),
     th.fg("dim", money(r.cost)),
@@ -193,13 +193,27 @@ export function countsLine(runs: WatchedRun[], th: Th = plainTheme): string {
 }
 
 /** Widget lines: a counts header, then executing runs, then waiting ones (dimmed), at most `max` rows. */
-export function widgetLines(runs: WatchedRun[], now: number, th: Th = plainTheme, titles?: Titles, max = 5): string[] | undefined {
+export function widgetLines(runs: WatchedRun[], now: number, th: Th = plainTheme, titles?: Titles, max = 5, width = Infinity): string[] | undefined {
   const exec = byExecuting(runs.filter((r) => isExecutingState(r.state)));
   const waiting = byExecuting(runs.filter((r) => isWaitingState(r.state)));
   const all = [...exec, ...waiting];
   if (!all.length) return undefined;
   const shown = all.slice(0, max);
-  const lines = [countsLine(all, th), ...columns(shown.map((r) => runCells(r, now, th, titles))).map((l) => `  ${l}`)];
+  // The title column is the flexible one: measure the row without it, and give the title what is left,
+  // so the state ("plan ready, needs approval") always shows and only the title is cut.
+  // Too narrow even then: drop the kind column before the state would be cut.
+  let titleMax = 48;
+  let dropKind = false;
+  const rowCells = (r: WatchedRun, t: Th, max: number) => {
+    const c = runCells(r, now, t, titles, max);
+    return dropKind ? [c[0]!, c[1]!, ...c.slice(3)] : c;
+  };
+  if (Number.isFinite(width)) {
+    const fit = () => width - 2 - (Math.max(...columns(shown.map((r) => rowCells(r, plainTheme, 1))).map((l) => l.length)) - 1);
+    if (fit() < 10) dropKind = true;
+    titleMax = Math.max(6, Math.min(48, fit()));
+  }
+  const lines = [countsLine(all, th), ...columns(shown.map((r) => rowCells(r, th, titleMax))).map((l) => `  ${l}`)];
   if (all.length > max) lines.push(th.fg("dim", `  +${all.length - max} more · /luuna-runs`));
   return lines;
 }
@@ -283,7 +297,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     ui((c) => {
     const runs = activeRuns();
     const t = now();
-    if (c.mode === "tui" && widgetLines(runs, t)) c.ui.setWidget(WATCH_KEY, (_tui, theme) => new Lines(widgetLines(runs, t, theme, titles) ?? []));
+    if (c.mode === "tui" && widgetLines(runs, t)) c.ui.setWidget(WATCH_KEY, (_tui, theme) => ({ render: (w: number) => new Lines(widgetLines(runs, t, theme, titles, 5, w) ?? []).render(w), invalidate() {} }));
     else c.ui.setWidget(WATCH_KEY, widgetLines(runs, t, plainTheme, titles));
     const counts = statusText(runs) ?? "";
     if (counts !== lastCounts) {

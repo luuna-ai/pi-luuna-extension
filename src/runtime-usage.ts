@@ -49,6 +49,51 @@ export const RUNTIME_USAGE: Record<string, string> = {
   "run cancel": "run cancel <run>",
 };
 
+/**
+ * Common wrong forms an agent reaches for, mapped to the real verb (live trial: `run scouting <id>`
+ * was refused and the agent filed a dogfood ticket instead of retrying). Keys are the wrong leading
+ * words; the rest of the arguments is kept.
+ */
+const ALIASES: Array<[string[], string[]]> = [
+  [["run", "scouting"], ["scouting"]],
+  [["run", "scout"], ["scout"]],
+  [["run", "baselines"], ["baselines"]],
+  [["run", "baseline"], ["baseline"]],
+  [["baseline", "list"], ["baselines"]],
+  [["approval-policy", "show"], ["approval-policy"]],
+  [["plan", "approve-policy"], ["approve-policy"]],
+  [["run", "approve-policy"], ["approve-policy"]],
+  [["run", "publication"], ["publication"]],
+  [["ticket", "show"], ["tickets", "show"]],
+  [["scouting", "show"], ["scouting"]],
+];
+
+/** The corrected args and a note for the model when args start with a known wrong form; else undefined. */
+export function aliasOf(args: string[]): { args: string[]; note: string } | undefined {
+  // No early return on a known verb: `approval-policy show <p>` parses as approval-policy with extra args.
+  for (const [from, to] of ALIASES) {
+    if (from.every((w, i) => args[i] === w)) {
+      const fixed = [...to, ...args.slice(from.length)];
+      if (!runtimeRule(fixed)) continue;
+      const shown = fixed.filter((a) => a !== "--json");
+      return { args: fixed, note: `Ran \`lu ${shown.join(" ")}\`, the real form of \`lu ${from.join(" ")}\`.` };
+    }
+  }
+  return undefined;
+}
+
+/** The exact corrected call for a refused one: the closest usage's verb with the caller's positional args. */
+export function retryFor(args: string[]): string | undefined {
+  const { verb, rest } = parseRuntimeArgs(args);
+  const words = [...verb, ...rest];
+  const best = closestUsages(words, 1)[0];
+  if (!best) return undefined;
+  const bestVerb = best.split(" ").filter((p) => !/^[<[]|^\.\.\.$|^--/.test(p));
+  // Drop the caller's words that are part of either verb; keep their ids and flags.
+  const keep = words.filter((w) => !bestVerb.includes(w) && !verb.includes(w));
+  return `retry: ${JSON.stringify({ args: [...bestVerb, ...keep] })}`;
+}
+
 /** [min, max] positional arguments after the verb, or undefined when not checked. */
 function arity(usage: string): [number, number] | undefined {
   const parts = usage.split(" ").filter((p) => /^[<[]|^\.\.\.$/.test(p));
@@ -102,7 +147,7 @@ export function usageProblem(args: string[]): string | undefined {
     : "";
   const forms = () => `Closest valid forms: ${closestUsages(words).map((u) => `lu ${u}`).join(" · ")}.${repoHint}`;
   const rule = runtimeRule(args);
-  if (!rule) return `\`lu ${args.join(" ")}\` is not an allowlisted runtime verb. ${forms()}`;
+  if (!rule) return `\`lu ${args.join(" ")}\` is not an allowlisted runtime verb. ${forms()}\n${retryFor(args) ?? ""}`.trimEnd();
   if (rule.forbidden) return undefined;
   const usage = RUNTIME_USAGE[verb.join(" ")];
   const ar = usage ? arity(usage) : undefined;
@@ -110,7 +155,8 @@ export function usageProblem(args: string[]): string | undefined {
   // Only extra arguments are refused: some callers omit an optional project (`baselines --json`).
   if (rest.length > ar[1]) {
     const got = rest.length ? `got ${rest.length} argument(s) (${rest.join(" ")})` : "got none";
-    return `\`lu ${args.join(" ")}\`: usage is \`lu ${usage}\`; ${got}. ${forms()}`;
+    const fixed = [...verb, ...rest.slice(0, ar[1])];
+    return `\`lu ${args.join(" ")}\`: usage is \`lu ${usage}\`; ${got}. ${forms()}\nretry: ${JSON.stringify({ args: fixed })}`;
   }
   return undefined;
 }

@@ -48,7 +48,7 @@ const FAILED = /fail|error|reject|blocked|invalid|timed_out/i;
 export function stateLook(state: string): StateLook {
   const label = state.replace(/_/g, " ");
   if (SUCCESS.test(state)) return { icon: ICON.success, color: "success", label };
-  if (CANCELLED.test(state)) return { icon: ICON.cancelled, color: "warning", label };
+  if (CANCELLED.test(state) || /blocked/i.test(state)) return { icon: ICON.cancelled, color: "warning", label };
   if (FAILED.test(state)) return { icon: ICON.failed, color: "error", label };
   if (isExecutingState(state)) return { icon: ICON.executing, color: "accent", label };
   if (isWaitingState(state)) return { icon: ICON.waiting, color: "muted", label };

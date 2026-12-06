@@ -8,7 +8,7 @@
  */
 import { Frame, Lines } from "./render.ts";
 import { callLine, resultCard } from "./runtime-render.ts";
-import { usageProblem } from "./runtime-usage.ts";
+import { aliasOf, usageProblem } from "./runtime-usage.ts";
 import { runKindProblem, withDefaults } from "./runtime-defaults.ts";
 import { hasVerbSummary, scalarLines, verbSummary } from "./runtime-summaries.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -327,6 +327,17 @@ export interface FollowState {
   /** Display only: time since following started, and the latest cost an event reported. */
   elapsedMs?: number;
   costUsd?: number;
+  /** Display only: the run's kind (workflow, baseline, scouting, ...), from `run show`. */
+  kind?: string;
+  /** Display only: first and last event times (ISO), for the real duration. */
+  firstAt?: string;
+  lastAt?: string;
+  /** Display only: check results seen in events, by check name. */
+  checks?: Record<string, { status: string; reason?: string; ms?: number }>;
+  /** Display only: scout results seen in events, by area. */
+  scouts?: Record<string, { state: string; reason?: string }>;
+  /** Display only: the runtime's remediation text, when a stop event carried one. */
+  remediation?: string;
 }
 
 export function newFollowState(run: string): FollowState {
@@ -339,6 +350,24 @@ export function applyEvent(s: FollowState, e: RunEvent): FollowState {
   s.last = e.kind;
   const cost = obj(e.payload).cost_usd ?? obj(obj(e.payload).usage).cost_usd;
   if (typeof cost === "number") s.costUsd = cost;
+  if (e.at) {
+    s.firstAt ??= e.at;
+    s.lastAt = e.at;
+  }
+  {
+    const pl = obj(e.payload);
+    const r = obj(pl.result);
+    const check = str(r.recipe_id ?? pl.recipe_id);
+    const status = str(r.status ?? pl.status);
+    if (check && status) {
+      const ms = Number(r.duration_ms ?? pl.duration_ms) || Date.parse(str(r.finished_at) ?? "") - Date.parse(str(r.started_at) ?? "") || undefined;
+      (s.checks ??= {})[check] = { status, reason: str(r.reason ?? pl.reason), ...(ms && ms > 0 ? { ms } : {}) };
+    }
+    const area = str(pl.area);
+    if (area && /scout/.test(e.kind)) (s.scouts ??= {})[area] = { state: str(pl.state) ?? (/fail/.test(e.kind) ? "failed" : "succeeded"), reason: str(pl.reason) };
+    const fix = str(pl.remediation ?? pl.next_step ?? pl.hint);
+    if (fix) s.remediation = fix;
+  }
   const k = e.kind.toLowerCase();
   const p = phaseOf(k);
   const failed = /fail|error|reject|stopped|cancel/.test(k);
@@ -405,6 +434,14 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
       const client = deps.client()!;
       let args = stripHumanFlags(rawArgs);
       if (!args.length) return text("lu with no arguments is forbidden here. Try lu_runtime {args:[\"home\"]}.", {}, true);
+      const alias = aliasOf(args);
+      if (alias) {
+        // A common wrong form (`run scouting <id>`): run the real verb and say so, instead of refusing.
+        const r = await runVerb(deps, alias.args, signal, ctx);
+        const c = r.content[0] as { type: "text"; text: string } | undefined;
+        if (c?.type === "text") c.text = `${alias.note}\n${c.text}`;
+        return { ...r, details: { ...(r.details as Record<string, unknown>), aliased: alias.note } };
+      }
       const rule = runtimeRule(args);
       if (!rule) return text(usageProblem(args)!, { refused: "not-allowlisted" }, true);
       if (rule.forbidden) return text(`Refused: \`lu ${verbWords(args).join(" ")}\` is never callable by the agent: ${rule.forbidden}`, { forbidden: rule.forbidden }, true);
@@ -477,10 +514,28 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
       return text(summary + costNote, details);
     }
 
+/** The run's kind and times from `lu run show <run> --json`; empty when it cannot be read. */
+async function runInfo(client: RuntimeClient, run: string, signal?: AbortSignal): Promise<{ kind?: string; createdAt?: string; updatedAt?: string }> {
+  try {
+    const r = await client.run(["run", "show", run, "--json"], { signal, timeoutMs: 10_000 });
+    if (!r?.ok) return {};
+    const j = obj(r.json);
+    return { kind: str(obj(j.metadata).kind ?? j.kind), createdAt: str(j.created_at), updatedAt: str(j.updated_at) };
+  } catch {
+    return {};
+  }
+}
+
 /** Follow a run to the end, streaming the phase checklist through onUpdate. Aborting stops following only. */
 export async function followRun(client: RuntimeClient, run: string, signal: AbortSignal | undefined, onUpdate: Update): Promise<Result> {
             const state = newFollowState(run);
       const startedAt = Date.now();
+      const info = await runInfo(client, run, signal);
+      if (info.kind) state.kind = info.kind;
+      const elapsed = () => {
+        const span = Date.parse(state.lastAt ?? "") - Date.parse(info.createdAt ?? state.firstAt ?? "");
+        return Number.isFinite(span) && span > 0 ? span : Date.now() - startedAt;
+      };
       const ctl = new AbortController();
       const abort = () => ctl.abort();
       signal?.addEventListener("abort", abort, { once: true });
@@ -491,7 +546,7 @@ export async function followRun(client: RuntimeClient, run: string, signal: Abor
           run,
           (e) => {
             applyEvent(state, e);
-            state.elapsedMs = Date.now() - startedAt;
+            state.elapsedMs = elapsed();
             onUpdate?.({ content: [{ type: "text", text: checklist(state, true) }], details: { state: structuredClone(state) } });
           },
           { signal: ctl.signal },
@@ -510,7 +565,9 @@ export async function followRun(client: RuntimeClient, run: string, signal: Abor
           { state, ended: false },
         );
       }
-      state.elapsedMs = Date.now() - startedAt;
+      const done = await runInfo(client, run, signal);
+      const span = Date.parse(done.updatedAt ?? "") - Date.parse(done.createdAt ?? "");
+      state.elapsedMs = Number.isFinite(span) && span > 0 ? span : elapsed();
       const lines = [checklist(state, false)];
       const details: Record<string, unknown> = { state, ended: true };
       const pub = await client.run(["publication", run, "--json"], { signal });
@@ -622,7 +679,7 @@ export function registerRuntimeTools(pi: ExtensionAPI, deps: RuntimeToolDeps): v
     renderResult(result, { expanded, isPartial }, theme, context) {
       const hint = context?.keyHint?.("app.tools.expand", "to expand") || undefined;
       const card = resultCard(
-        { text: firstText(result), details: (result.details ?? {}) as Record<string, unknown>, isError: (result as { isError?: boolean }).isError, expanded, isPartial, hint },
+        { text: firstText(result), details: (result.details ?? {}) as Record<string, unknown>, isError: (result as { isError?: boolean }).isError || context?.isError, expanded, isPartial, hint },
         theme,
       );
       return new Frame(card, theme);
