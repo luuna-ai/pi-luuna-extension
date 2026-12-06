@@ -340,7 +340,8 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
     warnings: () => warnings,
   };
 
-  watch = createRuntimeWatch(pi, host);
+  // The watcher redraws the footer (the only status line) when the run counts change.
+  watch = createRuntimeWatch(pi, host, (ctx) => void status(ctx).catch(() => {}));
   registerDashboard(pi, host, () => host.runtime!());
   registerInit(pi, host);
   registerWorkflow(pi, host);

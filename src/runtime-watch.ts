@@ -61,6 +61,12 @@ export interface RunWatcherDeps {
   project: () => string | undefined;
   settings: () => { intervalMs: number; wakeAgent: boolean };
   now?: () => number;
+  /**
+   * Called (with the watcher's ctx) when the executing/waiting counts change. The host owns the one
+   * footer status line and redraws it from active()/executing(); the watcher sets no status of its
+   * own, so the counts are never shown twice ("· 0 executing · 0 ready 0 executing ·").
+   */
+  onChange?: (ctx: ExtensionContext) => void;
 }
 
 export interface RunWatcher {
@@ -207,6 +213,8 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
   let flagged = new Set<string>();
 
   const activeRuns = () => [...known.values()];
+  /** The counts last reported through onChange; reset on stop(). */
+  let lastCounts: string | undefined;
   const executingRuns = () => activeRuns().filter((r) => isExecutingState(r.state));
 
   /** UI calls on a ctx that Pi has replaced (reload, session switch; Pi >= 0.69 throws) stop the watcher. */
@@ -225,7 +233,11 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     const runs = activeRuns();
     const t = now();
     c.ui.setWidget(WATCH_KEY, widgetLines(runs, t));
-    c.ui.setStatus(WATCH_KEY, statusText(runs));
+    const counts = statusText(runs) ?? "";
+    if (counts !== lastCounts) {
+      lastCounts = counts;
+      deps.onChange?.(c);
+    }
     });
   }
 
@@ -343,7 +355,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
       try {
         if (c?.hasUI) {
           c.ui.setWidget(WATCH_KEY, undefined);
-          c.ui.setStatus(WATCH_KEY, undefined);
+          c.ui.setStatus(WATCH_KEY, undefined); // clears a status left by an older version
         }
       } catch {
         /* the ctx is already stale */
@@ -356,6 +368,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
       pi = undefined;
       ctx = undefined;
       known = new Map();
+      lastCounts = undefined;
       seeded = false;
       polls = 0;
     },
@@ -464,12 +477,12 @@ async function lookupProject(client: ProjectLookupClient, cwd: string, signal?: 
  * session_shutdown. The client, project and watch settings are read fresh on every start, and the
  * run state is rebuilt from the runtime, never carried over from a previous session.
  */
-export function createRuntimeWatch(pi: ExtensionAPI, host: LuunaHost): { start(ctx: ExtensionContext): void; stop(): void; watcher: RunWatcher } {
+export function createRuntimeWatch(pi: ExtensionAPI, host: LuunaHost, onChange?: (ctx: ExtensionContext) => void): { start(ctx: ExtensionContext): void; stop(): void; watcher: RunWatcher } {
   let project: string | undefined;
   // The defaults of src/settings.ts: wakeAgent is true with autonomy "full" (the default); loadSettings overrides.
   let settings = { intervalMs: 15_000, wakeAgent: true };
   let gen = 0;
-  const watcher = createRunWatcher({ client: () => host.runtime?.(), project: () => project, settings: () => settings });
+  const watcher = createRunWatcher({ client: () => host.runtime?.(), project: () => project, settings: () => settings, onChange });
   return {
     watcher,
     start(ctx) {

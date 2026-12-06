@@ -110,6 +110,8 @@ test("runtime mode: footer, context, bash guard and host.run", { skip: !LU && "l
       await host.refresh(ctx);
       await until(() => /1 executing /.test(f.status.get("luuna") ?? ""));
       assert.match(f.status.get("luuna") ?? "", /^luuna · .+ · runtime feedface · 1 executing · /);
+      const shown = [...f.status.values()].filter(Boolean).join(" ");
+      assert.equal(shown.match(/executing/g)?.length, 1, `the run counts appear once in the footer: ${shown}`);
 
       const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
       await f.emit("before_agent_start", event, ctx);

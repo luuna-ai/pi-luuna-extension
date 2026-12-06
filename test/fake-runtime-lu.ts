@@ -88,8 +88,8 @@ export type FakeState = {
   runs?: unknown[];
   events?: Record<string, unknown[]>;
   plan?: unknown;
-  /** "error": approve-policy exits 1 with no decision, like a missing policy or a transport error. */
-  policy?: "approved" | "refused" | "error";
+  /** "error": approve-policy exits 1 with no decision (a transport error). "none": the project has no policy (real text). */
+  policy?: "approved" | "refused" | "error" | "none";
   baselines?: unknown[];
   /** Replaces the default `publication` answer. */
   publication?: unknown;
@@ -147,7 +147,8 @@ else if (a === "run" && b === "artifact") {
 else if (a === "plan" && b === "show") out({ ...s.plan, id: c || s.plan.id });
 else if (a === "scout") out({ ticket_id: b, scouting_id: "scouting-fake-1", state: "running" });
 else if (a === "approve-policy") {
-  if (s.policy === "error") fail("error: no approval policy is set for this project");
+  if (s.policy === "error") fail("error: connection refused (runtime socket)");
+  if (s.policy === "none") fail("Approval by policy refused: the plan's project has no approval policy; a person approves it Approve the current plan revision first; approval binds to its exact hash.");
   if (s.policy === "refused") {
     out({ plan_id: b, approved: false, rules: [
       { rule: "require_passing_baseline", passed: false, reason: "no passing baseline at the plan's base" },

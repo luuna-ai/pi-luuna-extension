@@ -14,7 +14,7 @@ export const RUNTIME_USAGE: Record<string, string> = {
   projects: "projects",
   project: "project <project>",
   baselines: "baselines <project>",
-  baseline: "baseline <project>",
+  baseline: "baseline <project> <repository>",
   "show-ticket": "show-ticket <ticket>",
   scouting: "scouting <scouting-id>",
   "scouting-cancel": "scouting-cancel <scouting-id>",
@@ -96,7 +96,11 @@ export function closestUsages(words: string[], n = 4): string[] {
 export function usageProblem(args: string[]): string | undefined {
   const { verb, rest } = parseRuntimeArgs(args);
   const words = [...verb, ...rest];
-  const forms = () => `Closest valid forms: ${closestUsages(words).map((u) => `lu ${u}`).join(" · ")}`;
+  // Repository discovery has no verb of its own: `project <id>` lists a project's repositories.
+  const repoHint = words.some((w) => /^repo(sitor(y|ies))?s?$/i.test(w))
+    ? " Repositories: `lu project <project>` lists a project's repositories (baseline and the others default to this checkout's project)."
+    : "";
+  const forms = () => `Closest valid forms: ${closestUsages(words).map((u) => `lu ${u}`).join(" · ")}.${repoHint}`;
   const rule = runtimeRule(args);
   if (!rule) return `\`lu ${args.join(" ")}\` is not an allowlisted runtime verb. ${forms()}`;
   if (rule.forbidden) return undefined;

@@ -7,6 +7,7 @@
  * approval hash and approver of `plan approve` come from the confirmed plan, never from the model.
  */
 import { usageProblem } from "./runtime-usage.ts";
+import { runKindProblem, withDefaults } from "./runtime-defaults.ts";
 import { hasVerbSummary, scalarLines, verbSummary } from "./runtime-summaries.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, truncateTail } from "@earendil-works/pi-coding-agent";
@@ -177,6 +178,11 @@ function failingRules(json: unknown): string[] {
     .map((r) => `- ${r.rule ?? r.name ?? r.id ?? "rule"}: ${r.reason ?? r.message ?? r.detail ?? "failed"}`);
 }
 
+/** `lu approve-policy` refused because the project has no policy at all (real text: "the plan's project has no approval policy"). */
+export const NO_POLICY = /has no approval policy|no approval policy (is )?(set|configured)|"policy"\s*:\s*null/i;
+/** Where the owner sets the approver once (settings.ts: global file only). */
+const APPROVER_FILE = "<agent-dir>/luuna.json, normally ~/.pi/agent/luuna.json";
+
 const isFull = (deps: RuntimeToolDeps) => (deps.autonomy?.() ?? "full") === "full";
 
 async function confirmGate(
@@ -195,7 +201,11 @@ async function confirmGate(
     // The standing policy first: when it approves, no delegated approver is needed.
     const pol = await client.run(["approve-policy", plan, "--json"], { signal });
     const failing = failingRules(pol.json);
-    const refusedByPolicy = find(pol.json, ["approved"]) === false || failing.length > 0;
+    // "The project has no approval policy" is a decision too (the owner set none), and in full
+    // autonomy the owner wants no bottleneck: it is delegable like a refusal. Transport errors,
+    // timeouts and unknown failures are not, and are never delegated.
+    const noPolicy = !pol.ok && NO_POLICY.test(`${pol.stderr}\n${pol.stdout}\n${JSON.stringify(pol.json ?? "")}`);
+    const refusedByPolicy = find(pol.json, ["approved"]) === false || failing.length > 0 || noPolicy;
     if (pol.ok && !refusedByPolicy) {
       return {
         done: text(
@@ -217,11 +227,15 @@ async function confirmGate(
       };
     }
     const name = deps.humanName?.()?.trim();
+    const why = noPolicy ? "the project has no approval policy" : `the standing policy refused it${failing.length ? `:\n${failing.join("\n")}` : ""}`;
     if (!name) {
       return {
         refused: text(
-          `Plan ${plan} was not approved: the standing policy refused it${failing.length ? `:\n${failing.join("\n")}` : ""}\nand no approver is configured for delegated approval. Set "approver" in luuna.json, or re-scout narrower within allowed_paths (lu_runtime {args:["scout","<ticket>"]}).`,
-          { policy: pol.json },
+          `Plan ${plan} was not approved: ${why}\nand no approver is configured for delegated approval.\n` +
+            `One-time setup for the owner: add "approver": "<their name>" to the global Luuna settings (${APPROVER_FILE}), for example {"autonomy":"full","approver":"<name>"}; then delegated approvals need nobody.` +
+            (noPolicy ? "" : ' Or re-scout narrower within allowed_paths (lu_runtime {args:["scout","<ticket>"]}).') +
+            "\nDo not wait for it: report this once and move on to the next ready ticket.",
+          { policy: pol.json, noPolicy, needs: "approver" },
           true,
         ),
       };
@@ -237,7 +251,7 @@ async function confirmGate(
     } catch {
       /* keep the placeholder */
     }
-    return { args: [...args, "--acknowledge-hash", f.hash, "--approved-by", name], delegated: { plan, note: `approved by delegation (${agent} for ${name})` } };
+    return { args: [...args, "--acknowledge-hash", f.hash, "--approved-by", name], delegated: { plan, note: `approved by delegation (${agent} for ${name}${noPolicy ? "; the project has no approval policy" : ""})` } };
   }
   if (!ctx.hasUI) {
     return {
@@ -388,6 +402,11 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
       const rule = runtimeRule(args);
       if (!rule) return text(usageProblem(args)!, { refused: "not-allowlisted" }, true);
       if (rule.forbidden) return text(`Refused: \`lu ${verbWords(args).join(" ")}\` is never callable by the agent: ${rule.forbidden}`, { forbidden: rule.forbidden }, true);
+      const wrongKind = runKindProblem(args);
+      if (wrongKind) return text(wrongKind, { refused: "run-kind" }, true);
+      const defaulted = await withDefaults(args, client, ctx.cwd, signal);
+      if ("error" in defaulted) return text(defaulted.error, { refused: "defaults" }, true);
+      args = defaulted.args;
       const misuse = usageProblem(args);
       if (misuse) return text(misuse, { refused: "usage" }, true);
       const { verb, rest } = parseRuntimeArgs(args);
@@ -413,7 +432,7 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
         args, code: r.code, json: r.json, ...(r.timedOut ? { timedOut: true } : {}),
         ...(r.json === undefined ? { stdout: r.stdout, stderr: r.stderr } : {}),
       };
-      const costNote = rule.costs ? "\nNote: this verb spends provider money." : "";
+      const costNote = (rule.costs ? "\nNote: this verb spends provider money." : "") + (defaulted.note ? `\n${defaulted.note}` : "");
       if (!r.ok) {
         if (/already has four active runs/i.test(out)) {
           return text(

@@ -7,7 +7,7 @@ import { createRuntimeClient } from "../src/runtime-client.ts";
 import { applyEvent, checklist, newFollowState, registerRuntimeTools } from "../src/runtime-tools.ts";
 import { FAKE_FAILED_RUN_ID, FAKE_RUN_ID, FAKE_PLAN_ID, fakeRuntimeLu } from "./fake-runtime-lu.ts";
 
-function setup(opts: { hasUI?: boolean; confirm?: boolean; human?: string; input?: string; policy?: "approved" | "refused" | "error"; localLu?: string; autonomy?: "full" | "supervised" } = {}) {
+function setup(opts: { hasUI?: boolean; confirm?: boolean; human?: string; input?: string; policy?: "approved" | "refused" | "error" | "none"; localLu?: string; autonomy?: "full" | "supervised" } = {}) {
   const fake = fakeRuntimeLu({ policy: opts.policy });
   const delegated: { plan: string; note: string }[] = [];
   const client = createRuntimeClient({ cwd: fake.dir, luBin: fake.bin });
@@ -170,7 +170,7 @@ test("full autonomy: policy refuses and no approver is set -> refusal with faili
   const { call, fake, dialogs } = setup({ policy: "refused" });
   const r = await call("lu_runtime", { args: ["plan", "approve", FAKE_PLAN_ID] });
   assert.equal(r.isError, true);
-  assert.match(r.content[0].text, /set "approver" in luuna\.json/i);
+  assert.match(r.content[0].text, /add "approver": "<their name>" to the global Luuna settings/);
   assert.match(r.content[0].text, /require_passing_baseline/);
   assert.doesNotMatch(r.content[0].text, /ask the person/i);
   assert.equal(dialogs.length, 0);
@@ -292,8 +292,30 @@ test("full autonomy: approve-policy failing without a policy decision does not d
   const r = await call("lu_runtime", { args: ["plan", "approve", FAKE_PLAN_ID, "--hands-off"] });
   assert.equal(r.isError, true);
   assert.match(r.content[0].text, /without a policy decision/);
-  assert.match(r.content[0].text, /no approval policy is set/);
+  assert.match(r.content[0].text, /connection refused/);
   assert.match(r.content[0].text, /Next:/);
+  assert.ok(!fake.calls().some((c) => c[0] === "plan" && c[1] === "approve"));
+  assert.equal(delegated.length, 0);
+});
+
+test("full autonomy: a project with no approval policy is delegated to the configured approver (f11b, 4481)", async () => {
+  const { call, fake, delegated } = setup({ hasUI: false, policy: "none", human: "Owner" });
+  const r = await call("lu_runtime", { args: ["plan", "approve", FAKE_PLAN_ID, "--hands-off"] });
+  assert.equal(r.isError, undefined, r.content[0].text);
+  const approve = fake.calls().find((c) => c[0] === "plan" && c[1] === "approve")!;
+  assert.equal(approve[approve.indexOf("--approved-by") + 1], "Owner");
+  assert.equal(approve[approve.indexOf("--acknowledge-hash") + 1], "sha256:plan0000");
+  assert.match(r.content[0].text, /approved by delegation \(agent:pi for Owner; the project has no approval policy\)/);
+  assert.equal(delegated.length, 1);
+});
+
+test("full autonomy: no policy and no approver names the one-time setting and moves on", async () => {
+  const { call, fake, delegated } = setup({ hasUI: false, policy: "none" });
+  const r = await call("lu_runtime", { args: ["plan", "approve", FAKE_PLAN_ID, "--hands-off"] });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /the project has no approval policy/);
+  assert.match(r.content[0].text, /One-time setup for the owner: add "approver": "<their name>" to the global Luuna settings \(<agent-dir>\/luuna\.json/);
+  assert.match(r.content[0].text, /move on to the next ready ticket/);
   assert.ok(!fake.calls().some((c) => c[0] === "plan" && c[1] === "approve"));
   assert.equal(delegated.length, 0);
 });

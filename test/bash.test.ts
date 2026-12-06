@@ -265,12 +265,12 @@ function bestOf(n: number, fn: () => unknown): number {
 
 test("stays fast and bounded on 1 MB hostile commands", () => {
   const MB = 1 << 20;
-  // Wall-clock limits flake under load (runtime builds on this machine), so time is checked for
-  // growth, not speed: each 1 MB case is compared with the same case at 1/16 the size, measured in
-  // the same process right before it. Linear work grows ~16x (measured 12-18x), quadratic ~256x; the bound (32x, plus
-  // 50 ms of slack for noise on tiny timings) sits between. A hard 10 s ceiling (normal: well under
-  // 100 ms) still catches a blowup the ratio could hide.
-  const SMALL = MB / 16;
+  // Wall-clock limits flake under load (runtime builds, the parallel test runner), so time is checked
+  // for growth, not speed: each 1 MB case is compared with the same case at 256 KB, measured in the
+  // same process right before it, each as the best of 3 runs (which drops GC pauses). Linear work
+  // grows ~4x, quadratic ~16x; the bound (10x plus 50 ms for noise on tiny timings) sits between.
+  // A real quadratic scan of 1 MB takes far longer than the hard 5 s ceiling (normal: under 110 ms).
+  const SMALL = MB / 4;
   const fill = (unit: string, tail: string) => (size: number) => unit.repeat(Math.ceil(size / unit.length)) + tail;
   const nest = (size: number) => {
     let q = "lu plan list";
@@ -296,9 +296,9 @@ test("stays fast and bounded on 1 MB hostile commands", () => {
     const command = build(MB);
     const base = bestOf(3, () => luCalls(small));
     let calls: string[][] = [];
-    const ms = bestOf(2, () => (calls = luCalls(command)));
-    assert.ok(ms < 10_000, `${name} took ${Math.round(ms)} ms (hard ceiling 10 s)`);
-    assert.ok(ms < 32 * base + 50, `${name}: ${Math.round(ms)} ms at 1 MB vs ${base.toFixed(1)} ms at 64 KB, more than linear growth`);
+    const ms = bestOf(3, () => (calls = luCalls(command)));
+    assert.ok(ms < 5_000, `${name} took ${Math.round(ms)} ms (hard ceiling 5 s)`);
+    assert.ok(ms < 10 * base + 50, `${name}: ${Math.round(ms)} ms at 1 MB vs ${base.toFixed(1)} ms at 256 KB, more than linear growth`);
     assert.ok(process.memoryUsage().heapUsed < 512 * MB, `${name} left a ${process.memoryUsage().heapUsed} byte heap`);
     if (expected) assert.deepEqual(calls, expected, name);
     else assert.ok(calls.length > 0, `${name} found no call`);

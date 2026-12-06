@@ -63,7 +63,8 @@ test("bug 1: the watcher's queue ignores waiting runs, and the widget lists exec
   assert.match(lines[0]!, /validating/);
   const waitAt = lines.findIndex((l) => /^waiting \(42\):/.test(l));
   assert.ok(waitAt > 0, lines.join("\n"));
-  assert.equal(ui.status.get(WATCH_KEY), "3 executing (validating) · 42 waiting");
+  assert.equal(ui.status.get(WATCH_KEY), undefined, "the watcher sets no status of its own");
+  assert.equal(statusText(w.active()), "3 executing (validating) · 42 waiting");
   const listing = runsListing(parseRuns(state.runs), NOW);
   assert.match(listing, /^3 executing, 42 waiting, of 162/);
   assert.match(listing.split("\n")[1]!, /^\* /);

@@ -168,7 +168,60 @@ function scalars(j: J): string[] {
   return out;
 }
 
-const KNOWN = new Set(["health", "baselines", "baseline list", "approval-policy", "run list", "run show", "plan show", "scouting", "publication", "candidate", "run candidate", "home"]);
+
+/** Event types that carry a verdict: shown first, with their reasons. */
+const VERDICT = /^(scouting\.(scout_finished|plan_proposed|settled|failed)|candidate\.(check_finished|review_finished|validation_finished)|review\.(finished|verdict)|plan\.(ready|approved|rejected)|publication\.(pr_opened|published|failed)|workflow\.hands_off_stopped|run\.(failed|cancelled|canceled|completed|interrupted))$/;
+
+function eventVerdict(e: J): string {
+  const p = o(e.payload);
+  const r = o(p.result);
+  const rv = o(p.review);
+  const bits = [
+    s(p.area) ?? s(r.recipe_id) ?? s(p.recipe_id) ?? s(p.repository_id),
+    s(p.state) ?? s(r.status) ?? s(rv.verdict) ?? s(p.verdict),
+    s(p.reason) ?? s(r.reason) ?? (arr(rv.findings).length ? `${arr(rv.findings).length} finding(s)` : undefined),
+    s(p.url) ?? (s(p.plan_hash) ? `plan hash ${h8(p.plan_hash)}` : undefined),
+  ].filter(Boolean);
+  return `#${s(e.sequence) ?? "?"} ${s(e.type) ?? "?"}${bits.length ? `: ${bits.join(" · ")}` : ""}`;
+}
+
+function runEvents(list: any[]): string[] {
+  const events = list.map(o);
+  const counts = new Map<string, number>();
+  for (const e of events) counts.set(s(e.type) ?? "?", (counts.get(s(e.type) ?? "?") ?? 0) + 1);
+  const verdicts = events.filter((e) => VERDICT.test(s(e.type) ?? ""));
+  // Problems (invalid, failed, rejected, a reason given) before the routine verdicts.
+  const bad = (e: J) => /invalid|fail|reject|error|cancel|stopped/i.test(JSON.stringify(e.payload ?? "")) || !!s(o(e.payload).reason);
+  const ordered = [...verdicts.filter(bad), ...verdicts.filter((e) => !bad(e))];
+  const top = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, n]) => `${k} ${n}`);
+  return [
+    `${events.length} event(s); by kind: ${top.join(", ")}${counts.size > 6 ? `, +${counts.size - 6} more kinds` : ""}`,
+    ...(ordered.length ? ordered.slice(0, 9).map((e) => `- ${eventVerdict(e)}`) : ["no verdict events yet"]),
+    ...(ordered.length > 9 ? [`… ${ordered.length - 9} more verdict event(s)`] : []),
+  ];
+}
+
+function runAudit(j: J): string[] {
+  const run = o(j.run);
+  const sum = o(j.summary);
+  const integ = o(j.integrity);
+  const gates = arr(j.gates).map(o);
+  const failed = gates.filter((g) => g.status !== "passed");
+  const tally = new Map<string, number>();
+  for (const g of gates) tally.set(`${g.gate}=${g.status}`, (tally.get(`${g.gate}=${g.status}`) ?? 0) + 1);
+  const out = [
+    `${s(run.kind) ?? "run"} ${s(run.id) ?? "?"} · ${s(run.state) ?? "?"} · ${Math.round(Number(j.duration_ms ?? 0) / 1000)}s · ${s(j.event_count) ?? "?"} events · integrity ${integ.ok === false ? "BROKEN" : "ok"}`,
+    `issues: ${s(sum.errors) ?? 0} error(s), ${s(sum.warnings) ?? 0} warning(s) · gates: ${gates.length - failed.length} passed, ${failed.length} not passed`,
+  ];
+  for (const i of arr(j.issues).map(o).slice(0, 5)) out.push(`- ${s(i.severity) ?? "issue"} #${s(i.sequence) ?? "?"} ${s(i.event) ?? ""}: ${s(i.summary) ?? ""}`);
+  for (const g of failed.slice(0, 4)) out.push(`- gate ${s(g.gate)} ${s(g.status)} #${s(g.sequence) ?? "?"}: ${s(g.summary) ?? ""}`);
+  out.push(`gates: ${[...tally.entries()].map(([k, n]) => (n > 1 ? `${k} x${n}` : k)).join(", ") || "(none)"}`);
+  const agents = arr(j.agents).map(o).map((a) => `${s(a.role)}${a.model ? ` (${a.provider}/${a.model})` : ""}${a.sandbox ? ` sandbox ${a.sandbox}` : ""}`);
+  if (agents.length) out.push(`agents: ${agents.join(", ")}`);
+  out.push("(flow and gantt diagrams omitted; they are in the full answer)");
+  return out;
+}
+const KNOWN = new Set(["health", "baselines", "baseline list", "approval-policy", "run list", "run show", "plan show", "scouting", "publication", "candidate", "run candidate", "home", "run events", "run audit"]);
 
 /** Whether verbSummary has a verb-specific summary for these args. */
 export function hasVerbSummary(args: string[]): boolean {
@@ -197,6 +250,8 @@ export function verbSummary(args: string[], json: unknown, now = Date.now()): st
     case "publication": return finish(head, publication(j), args);
     case "candidate": case "run candidate": return finish(head, candidate(j), args);
     case "home": return finish(head, home(j), args);
+    case "run events": return finish(head, runEvents(Array.isArray(json) ? json : arr(j.events)), args);
+    case "run audit": return finish(head, runAudit(j), args);
   }
   if (Array.isArray(json)) {
     const rows = json.slice(0, 10).map((x) => {
