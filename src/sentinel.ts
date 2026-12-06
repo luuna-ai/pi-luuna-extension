@@ -175,6 +175,7 @@ const REFUSAL = /refused|not on the runtime allowlist|not an allowlisted|usage:|
 export function isIntended(text: string, details: any = {}): boolean {
   // Structured details from lu_runtime (refused: forbidden | autonomy | usage | run-kind; retry; delegated; queued; code).
   if (["autonomy", "forbidden"].includes(details?.refused)) return true;
+  if (details?.kind === "run.needs_human" || (Array.isArray(details?.labels) && details.labels.includes("needs-human"))) return true;
   if (details?.forbidden) return true;
   if (details?.retry || details?.retryWith || details?.delegated || details?.queued) return true;
   if (details?.code === 130 || details?.aborted || details?.cancelled) return true;
@@ -329,8 +330,10 @@ export function createSentinel(deps: SentinelDeps) {
     if (event.type === "runtime") {
       const kind = String(event.kind ?? "");
       const p = event.payload ?? {};
-      const labels: string[] = Array.isArray(p.labels) ? p.labels : [];
-      const problem = /^(validation\.failed|run\.failed|workflow\.hands_off_stopped)$/.test(kind) || labels.includes("needs-human");
+      // A run waiting on the owner (run.needs_human, label needs-human) is a decision, not a defect: it goes to
+      // the "needs you" notification and /luuna-today, never to a ticket (isIntended).
+      if (isIntended("", { ...p, kind })) return undefined;
+      const problem = /^(validation\.failed|run\.failed|workflow\.hands_off_stopped)$/.test(kind);
       if (!problem) return undefined;
       const reason = String(p.reason ?? p.message ?? (p.check ? `required check ${p.check} failed` : kind));
       return {

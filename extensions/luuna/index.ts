@@ -466,7 +466,7 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
     } catch {
       /* best effort */
     }
-  }, (ctx, text, level) => (autonomyCtl ? autonomyCtl.notify(ctx, text, level) : ctx.ui.notify(text, level)));
+  }, (ctx, text, level) => (autonomyCtl ? autonomyCtl.notify(ctx, text, level) : ctx.ui.notify(text, level)), (ev) => sentinel?.observe({ type: "runtime", ...ev }));
   registerDashboard(pi, host, () => host.runtime!());
   registerInit(pi, host);
   registerWorkflow(pi, host);

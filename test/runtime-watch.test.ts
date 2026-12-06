@@ -159,3 +159,56 @@ test("a delegated plan's run card says so, and the wake message names lu_runtime
   assert.doesNotMatch(msg, /lu_dogfood/);
   w.stop();
 });
+
+test("onEvent: state changes, needs-human and terminal events reach the sentinel; only problems are filed", async () => {
+  const { createSentinel } = await import("../src/sentinel.ts");
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const s = {
+    runs: [
+      { id: "w1", kind: "workflow", state: "implementing", project: "p" },
+      { id: "w2", kind: "workflow", state: "validating", project: "p" },
+      { id: "w3", kind: "workflow", state: "running", project: "p" },
+    ] as any[],
+  };
+  const { client } = fakeClient(s);
+  const events: any[] = [];
+  const filed: string[][] = [];
+  const sentinelClient: any = {
+    run: async (args: string[]) => (args[1] === "create" ? (filed.push(args), { ok: true, json: { id: `t${filed.length}` } }) : { ok: true, json: [] }),
+  };
+  const sentinel = createSentinel({ client: sentinelClient, cwd: "/tmp", project: "p", ledgerPath: join(mkdtempSync(join(tmpdir(), "sent-")), "l.jsonl") });
+  const w = createRunWatcher({
+    client: () => client,
+    project: () => "p",
+    settings: settings(),
+    onEvent: (ev) => {
+      events.push(ev);
+      sentinel.observe({ type: "runtime", ...ev });
+    },
+  });
+  const f = fakePi();
+  w.start(f.pi, f.ctx);
+  await w.poll();
+  assert.equal(events.length, 0, "the first poll only seeds");
+  s.runs[0] = { ...s.runs[0], state: "validating" };
+  s.runs[1] = { ...s.runs[1], state: "awaiting_approval" };
+  await w.poll();
+  assert.deepEqual(events.map((e) => [e.runId, e.kind]), [["w1", "run.state_changed"], ["w2", "run.state_changed"], ["w2", "run.needs_human"]]);
+  assert.equal(events[0].payload.from, "implementing");
+  assert.deepEqual(events[2].payload.labels, ["needs-human"]);
+  s.runs = [
+    { ...s.runs[0], state: "completed" },
+    { ...s.runs[1], state: "failed", stop_reason: "npm-test: Blocked (missing dependency jq)" },
+    { ...s.runs[2], state: "rejected", stop_reason: "hands-off stopped: review rejected twice" },
+  ];
+  await w.poll();
+  assert.deepEqual(events.slice(3).map((e) => [e.runId, e.kind]), [["w1", "run.completed"], ["w2", "run.failed"], ["w3", "workflow.hands_off_stopped"]]);
+  assert.equal(events.find((e) => e.kind === "run.failed").payload.reason, "npm-test: Blocked (missing dependency jq)");
+  await sentinel.idle();
+  // run.failed and hands_off_stopped are problems; needs-human is a decision (notified, never ticketed),
+  // and state changes and completed runs are not problems.
+  assert.equal(filed.length, 2, JSON.stringify(filed.map((a) => a[a.indexOf("--title") + 1])));
+  w.stop();
+});

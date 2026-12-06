@@ -69,8 +69,20 @@ export interface RunWatcherDeps {
    * own, so the counts are never shown twice ("· 0 executing · 0 ready 0 executing ·").
    */
   onChange?: (ctx: ExtensionContext) => void;
+  /**
+   * Runtime events the watcher infers from `lu run list` (it does not stream events): run.state_changed,
+   * run.needs_human (payload.labels ["needs-human"]), run.completed, run.cancelled, run.failed and
+   * workflow.hands_off_stopped (payload.reason). index.ts forwards them to the sentinel.
+   */
+  onEvent?: (ev: RuntimeWatchEvent) => void;
   /** Where notifications go: autonomy's notify (quiet hours queue them for /luuna-today); default ctx.ui.notify. */
   notify?: (ctx: ExtensionContext, text: string, level: "info" | "warning" | "error") => void;
+}
+
+export interface RuntimeWatchEvent {
+  runId: string;
+  kind: string;
+  payload: { state: string; kind: string; ticket?: string; from?: string; reason?: string; labels?: string[] };
 }
 
 export interface RunWatcher {
@@ -295,6 +307,15 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     }
   }
 
+  /** Forward an inferred runtime event; a throwing listener never stops the watcher. */
+  function emit(ev: RuntimeWatchEvent) {
+    try {
+      deps.onEvent?.(ev);
+    } catch {
+      /* best effort */
+    }
+  }
+
   function render() {
     ui((c) => {
     const runs = activeRuns();
@@ -331,6 +352,13 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     const delegation = run.plan ? delegations.get(run.plan) : undefined;
     const card: RunResultCard = { id: run.id, kind: run.kind, state: finalState, outcome, prUrl, stopReason, ...(delegation ? { delegation } : {}), at: now() };
     const level = outcome === "success" ? "info" : outcome === "cancelled" ? "warning" : "error";
+    const base = { state: finalState, kind: run.kind, ...(run.ticket ? { ticket: run.ticket } : {}), ...(stopReason ? { reason: stopReason } : {}) };
+    const handsOff = /hands.?off/i.test(`${finalState} ${stopReason ?? ""}`);
+    emit({
+      runId: run.id,
+      kind: outcome === "success" ? "run.completed" : outcome === "cancelled" ? "run.cancelled" : handsOff ? "workflow.hands_off_stopped" : "run.failed",
+      payload: outcome === "failure" ? { ...base, reason: stopReason ?? `${run.kind} run ended ${finalState}` } : base,
+    });
     const summary = `Luuna run ${shortId(run.id)} (${run.kind}) ${finalState}${prUrl ? `: ${prUrl}` : ""}${stopReason ? ` (${stopReason})` : ""}${delegation ? `; plan ${delegation}` : ""}`;
     if (run.ticket && titles.has(run.ticket)) card.title = titles.get(run.ticket);
     ui((c) => (deps.notify ? deps.notify(c, cardLines(card).join("\n"), level) : c.ui.notify(cardLines(card).join("\n"), level)));
@@ -379,8 +407,13 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
       }
     }
     for (const r of next.values()) {
+      const before = known.get(r.id);
+      if (seeded && before && before.state !== r.state) {
+        emit({ runId: r.id, kind: "run.state_changed", payload: { state: r.state, from: before.state, kind: r.kind, ...(r.ticket ? { ticket: r.ticket } : {}) } });
+      }
       if (needsPerson(r.state) && !flagged.has(r.id)) {
         flagged.add(r.id);
+        emit({ runId: r.id, kind: "run.needs_human", payload: { state: r.state, kind: r.kind, labels: ["needs-human"], reason: `${r.kind} run waits on a person: ${r.state}`, ...(r.ticket ? { ticket: r.ticket } : {}) } });
         ui((c) => (deps.notify ?? ((x: ExtensionContext, m: string, l: "info" | "warning" | "error") => x.ui.notify(m, l)))(c, `${ICON.waiting} luuna run ${shortId(r.id)} · ${r.kind}${r.ticket ? ` · ${ticketLabel(r.ticket, titles)}` : ""}\n  needs you: ${waitingFor(r.state)}\n  next: lu run show ${shortId(r.id)}`, "warning"));
       }
     }
@@ -552,12 +585,12 @@ async function lookupProject(client: ProjectLookupClient, cwd: string, signal?: 
  * session_shutdown. The client, project and watch settings are read fresh on every start, and the
  * run state is rebuilt from the runtime, never carried over from a previous session.
  */
-export function createRuntimeWatch(pi: ExtensionAPI, host: LuunaHost, onChange?: (ctx: ExtensionContext) => void, notify?: RunWatcherDeps["notify"]): { start(ctx: ExtensionContext): void; stop(): void; watcher: RunWatcher } {
+export function createRuntimeWatch(pi: ExtensionAPI, host: LuunaHost, onChange?: (ctx: ExtensionContext) => void, notify?: RunWatcherDeps["notify"], onEvent?: RunWatcherDeps["onEvent"]): { start(ctx: ExtensionContext): void; stop(): void; watcher: RunWatcher } {
   let project: string | undefined;
   // The defaults of src/settings.ts: wakeAgent is true with autonomy "full" (the default); loadSettings overrides.
   let settings = { intervalMs: 15_000, wakeAgent: true };
   let gen = 0;
-  const watcher = createRunWatcher({ client: () => host.runtime?.(), project: () => project, settings: () => settings, onChange, notify });
+  const watcher = createRunWatcher({ client: () => host.runtime?.(), project: () => project, settings: () => settings, onChange, notify, onEvent });
   return {
     watcher,
     start(ctx) {

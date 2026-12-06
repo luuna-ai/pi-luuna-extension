@@ -56,6 +56,25 @@ test("refusals carry structured details the sentinel reads as intended", async (
   for (const r of [unknown, forbidden, gated]) assert.ok(isIntended(r.content[0].text, r.details), JSON.stringify(r.details));
 });
 
+test("runtime events: needs-human is never ticketed; the same stop reason across runs files once", async () => {
+  const { createSentinel } = await import("../src/sentinel.ts");
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const filed: string[][] = [];
+  const client: any = { run: async (a: string[]) => (a[1] === "create" ? (filed.push(a), { ok: true, json: { id: `t${filed.length}` } }) : { ok: true, json: [] }) };
+  const s = createSentinel({ client, cwd: "/tmp", project: "p", ledgerPath: join(mkdtempSync(join(tmpdir(), "sent-")), "l.jsonl") });
+  s.observe({ type: "runtime", runId: "workflow-aaaaaaaa-1111-2222-3333-444444444444", kind: "run.needs_human", payload: { state: "plan_ready", labels: ["needs-human"] } });
+  const reason = "npm-test: Blocked (missing dependency jq)";
+  s.observe({ type: "runtime", runId: "workflow-bbbbbbbb-1111-2222-3333-444444444444", kind: "run.failed", payload: { reason } });
+  s.observe({ type: "runtime", runId: "workflow-cccccccc-1111-2222-3333-444444444444", kind: "run.failed", payload: { reason } });
+  await s.idle();
+  assert.equal(filed.length, 1);
+  assert.deepEqual(s.ledger().map((r) => r.action), ["filed", "occurrence"]);
+  assert.ok(isIntended("", { kind: "run.needs_human" }));
+  assert.ok(isIntended("", { labels: ["needs-human"] }));
+});
+
 test("labels: dogfood plus the area", () => {
   assert.deepEqual(labelsFor("luuna", "lu run follow exited 1"), ["dogfood", "runtime"]);
   assert.deepEqual(labelsFor("luuna", "lu tickets list refused the project"), ["dogfood", "missions"]);

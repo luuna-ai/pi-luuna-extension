@@ -42,7 +42,11 @@ function survivors(marker: string): number[] {
   return out.split("\n").filter((l) => l.includes(marker) && !l.includes("ps -axo")).map((l) => Number(l.trim().split(/\s+/)[0]));
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-async function noneLeft(marker: string, ms = 5000): Promise<number[]> {
+/**
+ * Descendants still alive after polling every 100 ms for up to `ms` (10 s: process exit is slow under
+ * load). An empty list passes; a descendant that genuinely survives is still returned, so the test fails.
+ */
+async function noneLeft(marker: string, ms = 10_000): Promise<number[]> {
   const end = Date.now() + ms;
   let left = survivors(marker);
   while (left.length && Date.now() < end) {
@@ -50,6 +54,13 @@ async function noneLeft(marker: string, ms = 5000): Promise<number[]> {
     left = survivors(marker);
   }
   return left;
+}
+
+/** Wait (up to 10 s) until the launcher's grandchild is running, so an abort really has something to kill. */
+async function started(marker: string, ms = 10_000): Promise<boolean> {
+  const end = Date.now() + ms;
+  while (!survivors(marker).length && Date.now() < end) await sleep(100);
+  return survivors(marker).length > 0;
 }
 
 const posix = process.platform !== "win32";
@@ -67,9 +78,7 @@ test("bug 9: aborting a follow (Esc) leaves no descendant", { skip: !posix }, as
   const client = createRuntimeClient({ cwd: l.dir, luBin: l.bin });
   const ctl = new AbortController();
   const p = client.follow(RUN, () => {}, { signal: ctl.signal, idleMs: 60_000 });
-  const end = Date.now() + 3000;
-  while (!survivors(l.marker).some(Boolean) && Date.now() < end) await sleep(50);
-  assert.ok(survivors(l.marker).length > 0, "the grandchild started");
+  assert.ok(await started(l.marker), "the grandchild started");
   ctl.abort();
   assert.equal((await p).ended, false);
   assert.deepEqual(await noneLeft(l.marker), []);
@@ -82,7 +91,7 @@ test("bug 9: runLu timeout and abort leave no descendant", { skip: !posix }, asy
   assert.deepEqual(await noneLeft(l.marker), []);
   const ctl = new AbortController();
   const p = runLu(l.bin, ["run", "follow", RUN], { cwd: l.dir, env: process.env, signal: ctl.signal, timeoutMs: 60_000 });
-  await sleep(500);
+  assert.ok(await started(l.marker), "the grandchild started before the abort");
   ctl.abort();
   assert.equal((await p).code, 130);
   assert.deepEqual(await noneLeft(l.marker), []);
