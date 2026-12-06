@@ -38,9 +38,33 @@ later (no Pi version is pinned) and Node 22.19.0 or later.
 pi install git:github.com/luuna-ai/pi-luuna-extension
 # or, from a checkout:
 pi install ./pi-luuna-extension
-# or try it once without installing:
-pi -e ./pi-luuna-extension/extensions/luuna/index.ts
 ```
+
+### Try a working copy without changing the installation
+
+`pi -ne -e /path/to/pi-luuna-extension/extensions/luuna/index.ts` loads only the working
+copy's **extension entry point**. `-ne` disables automatically discovered extensions, not skills
+or prompt templates: if the published package is installed, its skills and prompts can still load.
+To select all three resource types from the working copy for one session, run:
+
+```bash
+# Set this to the absolute path of your checkout or worktree.
+WORKTREE=/path/to/pi-luuna-extension
+pi -ne --no-skills --no-prompt-templates \
+  -e "$WORKTREE/extensions/luuna/index.ts" \
+  --skill "$WORKTREE/skills" \
+  --prompt-template "$WORKTREE/prompts"
+```
+
+The three disable flags suppress automatic discovery of extensions, skills and prompt templates
+(including those in the installed package); the explicit resource paths still load. This avoids
+mixing installed and working-copy resources, and also omits other automatically loaded resources
+of those types for this session. This checkout supplies the `luuna` and `luuna-config` skills and
+prompts such as `/luuna-next` and `/luuna-setup`, not `luuna-runtime` or `/luuna-drive`.
+
+Exit that session and run `pi` normally to return to the installed package. No package settings
+are changed, and no reinstall is needed. Do not use `pi install -l` with a working-copy path: it
+would record a machine-local path in project settings.
 
 Pi asks whether to trust a project the first time you open it. The extension stays inactive in a
 project until you trust it (`/trust` saves the decision).
