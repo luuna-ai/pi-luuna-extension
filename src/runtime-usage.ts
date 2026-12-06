@@ -66,6 +66,9 @@ const ALIASES: Array<[string[], string[]]> = [
   [["run", "publication"], ["publication"]],
   [["ticket", "show"], ["tickets", "show"]],
   [["scouting", "show"], ["scouting"]],
+  [["status"], ["home"]],
+  [["whoami"], ["health"]],
+  [["info"], ["health"]],
 ];
 
 /** The corrected args and a note for the model when args start with a known wrong form; else undefined. */
@@ -76,7 +79,8 @@ export function aliasOf(args: string[]): { args: string[]; note: string } | unde
       const fixed = [...to, ...args.slice(from.length)];
       if (!runtimeRule(fixed)) continue;
       const shown = fixed.filter((a) => a !== "--json");
-      return { args: fixed, note: `Ran \`lu ${shown.join(" ")}\`, the real form of \`lu ${from.join(" ")}\`.` };
+      const extra = from[0] === "status" ? " `lu health` shows the runtime's own status and build." : "";
+      return { args: fixed, note: `Ran \`lu ${shown.join(" ")}\`, the real form of \`lu ${from.join(" ")}\`.${extra}` };
     }
   }
   return undefined;

@@ -461,6 +461,19 @@ function retryOf(message: string): { retry?: { args: string[] } } {
   }
 }
 
+const policyCache = new Map<string, { at: number; none: boolean }>();
+
+/** Whether the project has no approval policy (`lu approval-policy <project> --json` -> {policy: null}); cached 60 s. */
+async function hasNoPolicy(client: RuntimeClient, project: string, signal?: AbortSignal): Promise<boolean> {
+  const hit = policyCache.get(project);
+  if (hit && Date.now() - hit.at < 60_000) return hit.none;
+  const r = await client.run(["approval-policy", project, "--json"], { signal, timeoutMs: 10_000 }).catch(() => undefined);
+  if (!r?.ok) return false;
+  const none = !obj(r.json).policy;
+  policyCache.set(project, { at: Date.now(), none });
+  return none;
+}
+
 /** Run one allowlisted verb with the gates (what `lu_runtime {args}` does). */
 export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: AbortSignal | undefined, ctx: ExtensionContext): Promise<Result> {
       const missing = noClient(deps);
@@ -468,6 +481,13 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
       const client = deps.client()!;
       let args = stripHumanFlags(rawArgs);
       if (!args.length) return text("lu with no arguments is forbidden here. Try lu_runtime {args:[\"home\"]}.", {}, true);
+      if (args[0] === "today") {
+        return text(
+          'There is no `lu today`. The owner\'s /luuna-today command shows today\'s runs, pull requests, approvals and what waits on them. The runtime\'s own overview: lu_runtime {args:["home"]}.\nretry: {"args":["home"]}',
+          { refused: "usage", reason: "today", retry: { args: ["home"] } },
+          true,
+        );
+      }
       const alias = aliasOf(args);
       if (alias) {
         // A common wrong form (`run scouting <id>`): run the real verb and say so, instead of refusing.
@@ -546,7 +566,20 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
           return text(`${summarize(args, r.json)}\nNot approved by policy. Failing rules:\n${failing.join("\n") || "(none reported)"}${costNote}`, details, true);
         }
       }
-      const summary = r.json === undefined ? out : summarize(args, r.json);
+      let summary = r.json === undefined ? out : summarize(args, r.json);
+      // A plan waiting in a project with no approval policy: approve-policy would fail, so say what does work.
+      if ((verb.join(" ") === "plan show" || verb[0] === "scouting") && !delegated) {
+        const j = obj(r.json);
+        const planId = str(j.plan_id) ?? (verb[0] === "plan" ? str(j.id) : undefined);
+        const project = str(j.project_id) ?? str(find(r.json, ["project_id"]));
+        const approved = str(obj(j.approval).approved_by ?? obj(j.approval).state);
+        if (planId && !approved && project && (await hasNoPolicy(client, project, signal))) {
+          details.noPolicy = true;
+          summary += `\nNo approval policy for project ${project}: approve-policy will refuse this plan. ${
+            isFull(deps) && deps.humanName?.() ? `Approve by delegation: lu_runtime {args:["plan","approve","${planId}","--hands-off"]}.` : "The owner sets a policy (lu set-approval-policy) or an approver in luuna.json."
+          }`;
+        }
+      }
       if (delegated) {
         details.delegated = delegated.note;
         deps.onDelegated?.(delegated.plan, delegated.note);

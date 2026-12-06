@@ -415,6 +415,7 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
   };
 
   autonomyCtl = createAutonomy({
+    approver: () => approver,
     client: () => host.runtime?.(),
     project: () => projectId,
     bin: () => (mode === "runtime" ? runtime?.bin : undefined),
@@ -430,7 +431,7 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
       const today = new Date().toDateString();
       return readSentinelLedger()
         .filter((r) => r.action === "filed" && new Date(r.at).toDateString() === today)
-        .map((r) => `${r.ticket ?? "?"} [${r.owner}] ${r.title}`);
+        .map((r) => ({ ticket: r.ticket, project: r.project, owner: r.owner, title: r.title, labels: r.labels, action: r.action }));
     },
     coachDigest: () => {
       const l = readCoachState(getAgentDir()).latest;

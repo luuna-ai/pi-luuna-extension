@@ -31,7 +31,7 @@
  * Filed from tool_result: isError results only, minus intended refusals (isIntended(): forbidden verbs,
  * details.refused === "autonomy", usage/alias refusals with a retry, delegated policy refusals, the
  * four-active-runs queue, user aborts/code 130). A refusal is filed only after REPEAT_N (3) repeats.
- * Ledger: JSONL, one LedgerRecord per line: {at, fingerprint, owner, source, title, action, ticket?, project?, where?, run?}.
+ * Ledger: JSONL, one LedgerRecord per line: {at, fingerprint, owner, source, title, action, ticket?, project?, where?, run?, labels?}.
  *
  * The body carries `fingerprint: <hex>` so open tickets can be matched later. Output is redacted
  * (tokens, LUUNA_* values, Authorization headers) and truncated to 4 KB. Never files about the owner.
@@ -68,9 +68,11 @@ export type LedgerRecord = {
   project?: string;
   where?: "runtime" | "local";
   run?: string;
+  /** The labels the ticket was filed with (filed records). */
+  labels?: string[];
 };
 
-export type FileResult = Pick<LedgerRecord, "action" | "owner" | "fingerprint" | "ticket" | "project" | "where"> & { error?: string };
+export type FileResult = Pick<LedgerRecord, "action" | "owner" | "fingerprint" | "ticket" | "project" | "where" | "labels"> & { error?: string };
 
 export type SentinelDeps = {
   client: Pick<RuntimeClient, "run">;
@@ -288,12 +290,12 @@ export function createSentinel(deps: SentinelDeps) {
     const args = ["tickets", "create", ...(project ? [project] : []), "--title", i.title, "--intent", text,
       "--criterion", `the symptom "${i.title}" no longer occurs`, "--type", "bug", "--label", labels.join(","), "--json"];
     const r = await deps.client.run(args, { timeoutMs: 60_000 }).catch((e) => ({ ok: false, stderr: String(e), stdout: "", json: undefined }));
-    if (r.ok) return rec({ action: "filed", ticket: ticketId(r.json) ?? "?", project, where: "runtime" });
+    if (r.ok) return rec({ action: "filed", ticket: ticketId(r.json) ?? "?", project, where: "runtime", labels });
     const err = (r.stderr || r.stdout).trim();
     if (!NOT_REGISTERED.test(err) && project) return { ...rec({ action: "failed", project }), error: err };
     const l = await fileLocal(owner, i, text, labels, fp);
     if ("existing" in l) return rec({ action: "occurrence", ticket: l.existing, project, where: "local" });
-    if ("ticket" in l) return rec({ action: "filed", ticket: l.ticket, project, where: "local" });
+    if ("ticket" in l) return rec({ action: "filed", ticket: l.ticket, project, where: "local", labels });
     return { ...rec({ action: "failed", project }), error: `${err}; local fallback: ${l.error}` };
   };
 

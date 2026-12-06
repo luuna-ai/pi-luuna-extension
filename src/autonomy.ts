@@ -24,7 +24,8 @@ import { execFile } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { cardText, money, section, shortId, type Card } from "./render.ts";
+import { Frame, cardText, money, shortId } from "./render.ts";
+import { todayCard, type TodayData, type TodaySentinel } from "./today.ts";
 import { isExecutingState, isActiveState } from "./run-states.ts";
 import { parseRuntimeArgs, positionals, runtimeEnv, runtimeRule, type RuntimeClient } from "./runtime-client.ts";
 import { DEFAULT_AUTONOMY, FAILED_CYCLES_BEFORE_PAUSE, LEVELS, levelOf, lowerLevel, QUIET, type AutonomyConfig, type AutonomyLevel, type SettingsResult } from "./settings.ts";
@@ -297,8 +298,10 @@ export interface AutonomyDeps {
   now?: () => Date;
   /** File a ticket (sentinel), returns its id. */
   fileTicket?: (t: { title: string; output: string; labels?: string[] }, ctx: ExtensionContext) => Promise<string | undefined>;
-  /** Lines for /luuna-today: sentinel tickets filed today. */
-  sentinelToday?: (ctx: ExtensionContext) => Promise<string[]> | string[];
+  /** /luuna-today: sentinel ledger records of today (local day). */
+  sentinelToday?: (ctx: ExtensionContext) => Promise<TodaySentinel[]> | TodaySentinel[];
+  /** The configured approver (luuna.json), for what a waiting plan needs. */
+  approver?: () => string | undefined;
   /** One line for /luuna-today: where the coach digest is. */
   coachDigest?: (ctx: ExtensionContext) => Promise<string | undefined> | string | undefined;
 }
@@ -322,7 +325,10 @@ export interface Autonomy {
   /** Note an approval or refusal for /luuna-today. */
   note(kind: "policy" | "delegated" | "refused", subject: string, detail?: string): void;
   notify(ctx: ExtensionContext, text: string, level: "info" | "warning" | "error"): void;
+  /** /luuna-today as plain lines (RPC, print mode, tests). */
   today(ctx: ExtensionContext): Promise<string[]>;
+  /** /luuna-today's data, for the framed card (src/today.ts). */
+  todayData(ctx: ExtensionContext): Promise<TodayData>;
 }
 
 export function createAutonomy(deps: AutonomyDeps): Autonomy {
@@ -337,6 +343,8 @@ export function createAutonomy(deps: AutonomyDeps): Autonomy {
   /** The failed cycles of the current streak, for the pause ticket. */
   const failures: string[] = [];
   let spendCache: { at: number; value: number } | undefined;
+  /** Ticket id -> title for /luuna-today, looked up once per ticket. */
+  const titleCache = new Map<string, string>();
 
   const readState = (): State => {
     try {
@@ -539,48 +547,65 @@ export function createAutonomy(deps: AutonomyDeps): Autonomy {
       if (ctx.hasUI) ctx.ui.notify(text, level);
     },
 
-    async today(ctx) {
+    async todayData(ctx) {
       const t = now();
       const rows = (await runList(ctx.signal)) ?? [];
-      const todays = rows.filter((r) => sameDay(r.createdAt, t));
+      const todays = rows.filter((r) => sameDay(r.createdAt, t)).sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
       const { total, perRun } = await spendToday(rows, ctx.signal);
       const ledger = readJsonl(paths().ledger).filter((r) => sameDay(r.at, t));
+      const allLedger = readJsonl(paths().ledger);
       const queued = readJsonl(paths().queue).filter((r) => sameDay(r.at, t));
       const log = readJsonl(paths().log).filter((r) => sameDay(r.at, t));
       const st = readState();
-      const body: string[] = [];
       const p = api.paused();
-      body.push(`level ${effective()}${rt.owned ? " (runtime-owned)" : " (local mirror)"}${p ? ` · PAUSED: ${p.reason}` : ""} · failure streak ${st.streak}/${FAILED_CYCLES_BEFORE_PAUSE}`);
-      body.push(`spend today ${money(total) || "$0.00"}${cfg.daily_spend_cap !== null ? ` of ${money(cfg.daily_spend_cap)} cap` : " (no cap)"}`);
-      body.push(section(`Runs today (${todays.length})`));
-      for (const r of todays.slice(0, 15)) body.push(`${shortId(r.id)} ${r.kind ?? "run"} ${r.state}${r.ticket ? ` · ${r.ticket}` : ""}${perRun.get(r.id) ? ` · ${money(perRun.get(r.id))}` : ""}`);
-      if (!todays.length) body.push("none");
-      const prs = todays.filter((r) => r.prUrl || /^published$/i.test(r.state));
-      body.push(section(`Pull requests opened (${prs.length})`));
-      for (const r of prs) body.push(`${shortId(r.id)} ${r.prUrl ?? "published"}`);
-      const approvals = ledger.filter((r) => r.kind === "policy" || r.kind === "delegated");
-      body.push(section(`Approvals (${approvals.filter((r) => r.kind === "policy").length} policy · ${approvals.filter((r) => r.kind === "delegated").length} delegated)`));
-      for (const r of approvals.slice(-10)) body.push(`${r.kind} ${r.subject}${r.detail ? ` · ${r.detail}` : ""}`);
-      const waiting = [
-        ...ledger.filter((r) => r.kind === "refused").map((r) => `refused plan ${r.subject}${r.detail ? `: ${r.detail}` : ""}`),
-        ...rows.filter((r) => NEEDS_HUMAN.test(r.state) && isActiveState(r.state)).map((r) => `${shortId(r.id)} needs you (${r.state})`),
-        ...todays.filter((r) => FAILED.test(r.state)).map((r) => `${shortId(r.id)} ${r.state}${r.ticket ? ` · ${r.ticket}` : ""}`),
-      ];
-      body.push(section(`Waiting on you (${waiting.length})`));
-      body.push(...(waiting.length ? waiting.slice(0, 15) : ["nothing"]));
-      const sentinel = (await Promise.resolve(deps.sentinelToday?.(ctx)).catch(() => undefined)) ?? [];
-      body.push(section(`Sentinel tickets today (${sentinel.length})`));
-      body.push(...(sentinel.length ? sentinel.slice(0, 10) : ["none"]));
-      const coach = await Promise.resolve(deps.coachDigest?.(ctx)).catch(() => undefined);
-      body.push(section("Coach digest"), coach ?? "none yet");
-      if (queued.length) {
-        body.push(section(`Held during quiet hours (${queued.length})`));
-        body.push(...queued.slice(-10).map((r) => String(r.text)));
+      const toRun = (r: RunRow) => ({
+        id: r.id, kind: r.kind, state: r.state, ticket: r.ticket, plan: r.plan, project: r.project, createdAt: r.createdAt, prUrl: r.prUrl,
+        stopReason: str(r.raw.stop_reason ?? obj(r.raw.metadata).stop_reason ?? r.raw.reason), cost: perRun.get(r.id),
+      });
+      const refusedPlans: Record<string, string> = {};
+      for (const r of allLedger) if (r.kind === "refused" && typeof r.subject === "string") refusedPlans[r.subject] = String(r.detail ?? "policy refused");
+      // Whether the project has an approval policy decides what a waiting plan needs.
+      let hasPolicy: boolean | undefined;
+      const project = deps.project();
+      if (rows.some((r) => /^plan_ready$/i.test(r.state))) {
+        const pr = await deps.client()?.run(["approval-policy", ...(project ? [project] : []), "--json"], { signal: ctx.signal, timeoutMs: 10_000 }).catch(() => undefined);
+        if (pr?.ok) hasPolicy = Boolean(obj(pr.json).policy);
       }
-      body.push(section(`Autonomy changes today (${log.length})`));
-      body.push(...(log.length ? log.map((r) => `${String(r.at).slice(11, 16)} ${r.field}: ${JSON.stringify(r.from)} -> ${JSON.stringify(r.to)} (${r.who})`) : ["none"]));
-      const card: Card = { head: `Luuna today · ${t.toDateString()}`, body, foot: "/luuna-pause · /luuna-resume · /luuna-runs" };
-      return cardText(card);
+      const tickets = [...new Set([...todays, ...rows.filter((r) => isActiveState(r.state))].map((r) => r.ticket).filter((x): x is string => !!x))].slice(0, 12);
+      const titles: Record<string, string> = {};
+      await Promise.all(tickets.map(async (id) => {
+        if (titleCache.has(id)) return void (titles[id] = titleCache.get(id)!);
+        const r = await deps.client()?.run(["tickets", "show", id, "--json"], { signal: ctx.signal, timeoutMs: 10_000 }).catch(() => undefined);
+        const title = str(obj(r?.json).title);
+        if (title) titleCache.set(id, (titles[id] = title));
+      }));
+      const sentinel = (await Promise.resolve(deps.sentinelToday?.(ctx)).catch(() => undefined)) ?? [];
+      const coach = await Promise.resolve(deps.coachDigest?.(ctx)).catch(() => undefined);
+      return {
+        at: t.toISOString(),
+        level: effective(),
+        runtimeOwned: rt.owned,
+        paused: p ? p.reason : undefined,
+        streak: st.streak,
+        maxStreak: FAILED_CYCLES_BEFORE_PAUSE,
+        spend: total,
+        cap: cfg.daily_spend_cap,
+        runs: todays.map(toRun),
+        all: rows.map(toRun),
+        approvals: ledger.filter((r) => r.kind === "policy" || r.kind === "delegated").map((r) => ({ kind: String(r.kind), subject: String(r.subject), ...(r.detail ? { detail: String(r.detail) } : {}) })),
+        refusedPlans,
+        hasPolicy,
+        approver: deps.approver?.(),
+        titles,
+        sentinel,
+        coach,
+        queued: queued.map((r) => String(r.text)),
+        changes: log.map((r) => `${String(r.at).slice(11, 16)} ${r.field}: ${JSON.stringify(r.from)} -> ${JSON.stringify(r.to)} (${r.who})`),
+      };
+    },
+
+    async today(ctx) {
+      return cardText(todayCard(await api.todayData(ctx)));
     },
   };
   return api;
@@ -588,8 +613,11 @@ export function createAutonomy(deps: AutonomyDeps): Autonomy {
 
 // ---------------------------------------------------------------- commands
 
+export const TODAY_ENTRY = "luuna-today";
+
 /** /luuna-pause, /luuna-resume and /luuna-today. Typed by the owner; never offered to the model as tools. */
 export function registerAutonomyCommands(pi: ExtensionAPI, a: () => Autonomy | undefined): void {
+  pi.registerEntryRenderer?.<TodayData>(TODAY_ENTRY, (entry, _opts, theme) => new Frame(todayCard(entry.data!, theme), theme));
   const tell = (ctx: ExtensionContext, text: string, level: "info" | "warning" | "error" = "info") =>
     ctx.hasUI ? ctx.ui.notify(text, level) : void process.stderr.write(`luuna: ${text}\n`);
   pi.registerCommand("luuna-pause", {
@@ -613,7 +641,11 @@ export function registerAutonomyCommands(pi: ExtensionAPI, a: () => Autonomy | u
     handler: async (_args, ctx) => {
       const x = a();
       if (!x) return tell(ctx, "Luuna autonomy is not loaded in this session.", "warning");
-      tell(ctx, (await x.today(ctx)).join("\n"));
+      const data = await x.todayData(ctx);
+      // In the TUI a framed, colored card in the transcript (TUI-only entry, never sent to the model);
+      // elsewhere the same card as plain lines.
+      if (ctx.mode === "tui" && pi.appendEntry) pi.appendEntry<TodayData>(TODAY_ENTRY, data);
+      else tell(ctx, cardText(todayCard(data)).join("\n"));
     },
   });
 }

@@ -260,8 +260,8 @@ test("change log: each changed value once, with who and when; /luuna-today shows
   const a = createAutonomy({ client: () => undefined, project: () => "demo", bin: () => undefined, agentDir: s.agentDir });
   await a.load(loadSettings(s.ctx), s.ctx);
   const screen = (await a.today(s.ctx)).join("\n");
-  assert.match(screen, /Autonomy changes today \(3\)[\s\S]*level: "run" -> "propose"/);
-  assert.match(screen, /level propose \(local mirror\)/);
+  assert.match(screen, /── Autonomy[\s\S]*level: "run" -> "propose"/);
+  assert.match(screen, /level propose \(local\)/);
 });
 
 test("today: runs, PRs, approvals (policy vs delegated), waiting on owner, sentinel, coach, spend", async () => {
@@ -273,20 +273,22 @@ test("today: runs, PRs, approvals (policy vs delegated), waiting on owner, senti
   ], { "run-11111111": 1.5, "run-22222222": 0.5 });
   const a = createAutonomy({
     client: () => client, project: () => "demo", bin: () => undefined, agentDir: s.agentDir,
-    sentinelToday: () => ["tk-1 [luuna] runtime refused"], coachDigest: () => "coach: 2 suggestions",
+    sentinelToday: () => [{ ticket: "ticket-aaaabbbb-1111-2222-3333-444444444444", project: "luuna", owner: "luuna", title: "runtime refused", labels: ["dogfood", "runtime"], action: "filed" }],
+    coachDigest: () => "coach: 2 suggestions",
   });
   await a.load(loadSettings(s.ctx), s.ctx);
   a.note("policy", "plan-a");
   a.note("delegated", "plan-b", "approved by delegation");
   a.note("refused", "plan-c", "the policy refused it");
   const screen = (await a.today(s.ctx)).join("\n");
-  assert.match(screen, /Runs today \(3\)/);
-  assert.match(screen, /Pull requests opened \(1\)[\s\S]*pull\/7/);
-  assert.match(screen, /Approvals \(1 policy · 1 delegated\)/);
-  assert.match(screen, /Waiting on you \(3\)[\s\S]*refused plan plan-c[\s\S]*needs you \(needs_human\)[\s\S]*failed/);
-  assert.match(screen, /tk-1 \[luuna\] runtime refused/);
+  assert.match(screen, /── Runs \(3\)/);
+  assert.match(screen, /── Pull requests \(1\)[\s\S]*pull\/7/);
+  assert.match(screen, /── Approvals \(1 policy · 1 delegated\)/);
+  assert.match(screen, /── Waiting on you \(2\)[\s\S]*needs human[\s\S]*next: lu run show[\s\S]*failed[\s\S]*next: lu run audit/);
+  assert.match(screen, /🐞\s+aaaabbbb\s+luuna\s+dogfood,runtime\s+runtime refused/);
   assert.match(screen, /coach: 2 suggestions/);
-  assert.match(screen, /spend today \$2\.00 of \$20\.00 cap/);
+  assert.match(screen, /\$2\.00 of \$20\.00 daily cap/);
+  assert.doesNotMatch(screen, /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/);
 });
 
 test("runtime-owned: lu autonomy detected through lu help --all, its setting wins, pause uses it", async () => {

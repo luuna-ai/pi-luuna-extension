@@ -273,7 +273,7 @@ test("autonomy: the level gates lu_runtime, /luuna-pause and /luuna-today work, 
       await commands.get("luuna-pause").handler("", ctx);
       assert.match(notes.join("\n"), /paused/i);
       await commands.get("luuna-today").handler("", ctx);
-      assert.match(notes.at(-1)!, /Luuna today[\s\S]*PAUSED[\s\S]*spend today .* of \$5\.00 cap[\s\S]*Autonomy changes today \(2\)/);
+      assert.match(notes.at(-1)!, /luuna today[\s\S]*of \$5\.00 daily cap[\s\S]*── Autonomy[\s\S]*paused: [\s\S]*->/);
       await commands.get("luuna-resume").handler("", ctx);
       assert.match(notes.at(-1)!, /resumed/i);
       const log = readFileSync(join(agentDir, "luuna", "autonomy-log.jsonl"), "utf8");

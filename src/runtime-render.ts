@@ -408,6 +408,8 @@ export function resultCard(v: ResultView, th: Th): Card {
       card = { head, body: v.expanded ? rest.map((l) => th.fg("dim", shortenIds(l))) : [th.fg("dim", `+${rest.length} line(s)${v.hint ? ` (${v.hint})` : ""}`)] };
     }
   }
+  // No approval policy: approve-policy would fail, so the footer says what does work.
+  if (d.noPolicy && (verb === "plan show" || verb === "scouting")) card = { ...card, foot: "no approval policy · set one (owner) or approver in luuna.json" };
   if (delegated) card = { ...card, bare: false, body: [delegated, ...card.body] };
   if (typeof d.aliased === "string") card = { ...card, bare: false, body: [th.fg("dim", `${ICON.sep} ${shortenIds(d.aliased).replace(/`/g, "")}`), ...card.body] };
   if (v.expanded && !card.bare && !card.foot) card.foot = `full answer: lu ${args.map(shortArg).join(" ")}`;
