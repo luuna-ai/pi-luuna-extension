@@ -1,6 +1,6 @@
 /**
  * pi-luuna-extension: Luuna's tickets, memory, prompts and intent inside Pi, through the `lu`
- * CLI's local verbs. It never uses the Luuna runtime (127.0.0.1:4242) or the desktop app.
+ * CLI's local verbs, and in runtime mode through the Luuna runtime too. It never uses the desktop app.
  *
  * What it adds to Pi:
  * - tools lu_tickets, lu_memory, lu_prompts, lu_intent (src/tools.ts)
@@ -13,6 +13,12 @@
  *   /luuna-workflow (src/workflow.ts), and /luuna-sync, /luuna-prime, /luuna-prompt,
  *   /luuna-memory, /luuna-repos, /luuna-config (src/commands.ts)
  * - lu_config and /luuna-config: read and audit the repository's Luuna configuration
+ *
+ * Runtime mode (docs/runtime-mode.md): when the `mode` setting allows it and `lu health` answers ok,
+ * the session also drives the Luuna runtime: allowlisted runtime verbs pass the bash guard (verbs a
+ * person must confirm go through lu_runtime), a watcher polls the runs, the footer shows the runtime
+ * build and the run count, and the context carries the runtime workflow and preflight warnings.
+ * Local mode is unchanged.
  *
  * Nothing runs lu until Pi trusts the project: an untrusted checkout gets no handshake, no
  * context, no guards and no lu_* tool calls.
@@ -31,6 +37,12 @@ import { registerConfigTool, registerLuTools, type ToolEnv } from "../../src/too
 import { type Group, ruleFor, VERBS } from "../../src/verbs.ts";
 import { registerWorkflow } from "../../src/workflow.ts";
 import { hasStore, workspace, type Workspace } from "../../src/workspace.ts";
+import { preflight, resolveMode, type Mode } from "../../src/mode.ts";
+import { createRuntimeClient, runtimeRule, type RuntimeClient, type RuntimeHealth } from "../../src/runtime-client.ts";
+import { createRuntimeWatch, registerRunEntryRenderer, registerRunsCommand, resolveProjectId } from "../../src/runtime-watch.ts";
+import { registerShipCommand } from "../../src/runtime-workflow.ts";
+import { registerRuntimeTools } from "../../src/runtime-tools.ts";
+import { DEFAULT_SETTINGS, loadSettings } from "../../src/settings.ts";
 
 const STATUS_KEY = "luuna";
 const SECTION = "luuna";
@@ -43,7 +55,9 @@ export default function luuna(pi: ExtensionAPI): void {
 }
 
 /** Registers everything on `pi` and returns the host the feature modules get, so tests can drive it. */
-export function createLuuna(pi: ExtensionAPI): LuunaHost {
+const RUNTIME_TOOL = "lu_runtime";
+
+export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } = {}): LuunaHost {
   /** The resolved lu binary; usable only once the handshake has set `client`. */
   let bin: string | undefined;
   /** Set only when the project is trusted and lu passed the handshake. */
@@ -51,6 +65,19 @@ export function createLuuna(pi: ExtensionAPI): LuunaHost {
   let problem: string | undefined = "not checked yet";
   let cached: { cwd: string; result: Promise<Workspace> } | undefined;
   const lock = new RepoLock();
+  /** Runtime mode state, reset in every session_start. */
+  let mode: Mode = "local";
+  let runtime: RuntimeClient | undefined;
+  let health: RuntimeHealth | undefined;
+  let warnings: string[] = [];
+  let autonomy: "full" | "supervised" = DEFAULT_SETTINGS.autonomy ?? "full";
+  let approver: string | undefined;
+  /** Created once the host exists (below); started in session_start, stopped in session_shutdown. */
+  let watch: ReturnType<typeof createRuntimeWatch> | undefined;
+  /** Set when the `mode` setting wanted the runtime but `lu health` (which never starts it) found it down. */
+  let runtimeDown: string | undefined;
+  /** lu_runtime is registered on first use of runtime mode and is active only in runtime mode. */
+  let runtimeToolRegistered = false;
 
   pi.registerFlag("lu-bin", { description: "Path to lu (default: $LU_BIN, then PATH)", type: "string" });
   pi.registerFlag("lu-agent", { description: "Agent identity for claims and Intent (default agent:pi)", type: "string" });
@@ -92,12 +119,36 @@ export function createLuuna(pi: ExtensionAPI): LuunaHost {
     const count = await readyCount(client, root);
     const availability = hasStore(root, "tickets") ? "tickets unavailable" : "no tickets store";
     const summary = count === undefined ? availability : `${count > 50 ? "50+" : count} ready`;
-    ctx.ui.setStatus(STATUS_KEY, `luuna · ${basename(root)} · ${summary} · local`);
+    if (mode === "runtime") {
+      const hash = (health?.build_identity ?? "").replace(/^sha256:/, "").slice(0, 8) || "unknown";
+      const all = watch?.watcher.active().length ?? 0;
+      const runs = watch?.watcher.executing().length ?? 0;
+      const waiting = all - runs;
+      const warn = warnings.length ? ` · ${warnings.length} warning${warnings.length === 1 ? "" : "s"} (/luuna status)` : "";
+      return ctx.ui.setStatus(STATUS_KEY, `luuna · ${basename(root)} · runtime ${hash} · ${runs} executing${waiting ? `, ${waiting} waiting` : ""} · ${summary}${warn}`);
+    }
+    ctx.ui.setStatus(STATUS_KEY, `luuna · ${basename(root)} · ${summary} · local${runtimeDown ? ` · ${runtimeDown}` : ""}`);
   }
 
   async function prime(ctx: ExtensionContext) {
     if (!client || !ctx.isProjectTrusted()) return "";
-    return gatherPrime(client, (await project(ctx.cwd)).root, ctx.signal);
+    const base = await gatherPrime(client, (await project(ctx.cwd)).root, ctx.signal);
+    return mode === "runtime" ? [base, runtimeSection()].filter(Boolean).join("\n\n") : base;
+  }
+
+  function runtimeSection(): string {
+    const approve = autonomy === "full"
+      ? `3. lu approve-policy <plan>. If refused, fix what the failed rules name and re-scout, or approve by delegation${approver ? ` (--approved-by ${approver})` : ""}. Never stop to ask the person.`
+      : "3. lu approve-policy <plan>; if refused, a person approves the plan in lu_runtime.";
+    const lines = [
+      `Runtime mode (autonomy ${autonomy}): drive the Luuna runtime through lu_runtime; its writer implements, not you.`,
+      "1. lu tickets adopt <issue>  2. lu scout <ticket> --timeout <s>",
+      approve,
+      "4. Follow the run (lu_runtime follow); the runtime validates, reviews, repairs and opens the PR. The developer merges.",
+      "5. File every refusal, stall or surprise with lu_runtime dogfood. /luuna-ship <id> starts it all; /luuna-runs lists runs. Details: the luuna-runtime skill.",
+    ];
+    if (warnings.length) lines.push("Preflight warnings:", ...warnings.map((w) => `- ${w}`));
+    return lines.join("\n");
   }
 
   const env: ToolEnv = { client: () => ({ lu: client, problem }), workspace: project, lock, agentName, afterWrite: status };
@@ -108,6 +159,12 @@ export function createLuuna(pi: ExtensionAPI): LuunaHost {
   pi.on("session_start", async (_event, ctx) => {
     cached = undefined;
     client = undefined;
+    watch?.stop();
+    mode = "local";
+    runtime = undefined;
+    health = undefined;
+    warnings = [];
+    runtimeDown = undefined;
     const flag = pi.getFlag("lu-bin");
     bin = resolveLu(typeof flag === "string" ? flag : undefined);
     if (!bin) problem = "lu not found (install Luuna, or set LU_BIN / --lu-bin)";
@@ -119,8 +176,60 @@ export function createLuuna(pi: ExtensionAPI): LuunaHost {
         problem = undefined;
       } else problem = result.problem ?? "lu unavailable";
     }
+    if (client && bin) await startRuntime(ctx, bin);
+    else setRuntimeTool(false);
     await status(ctx);
   });
+
+  pi.on("session_shutdown", async () => {
+    watch?.stop();
+  });
+
+  /** Resolve the mode for a trusted session with a working lu, and start the runtime side when it is on. */
+  async function startRuntime(ctx: ExtensionContext, luBin: string) {
+    const { settings } = loadSettings(ctx);
+    autonomy = settings.autonomy ?? "full";
+    approver = settings.approver;
+    const setting = settings.mode ?? "auto";
+    if (setting === "local") return setRuntimeTool(false);
+    const root = (await project(ctx.cwd)).root;
+    const rt = createRuntimeClient({ cwd: root, luBin: options.runtimeBin ?? luBin });
+    // health() probes with LUUNA_NO_AUTO_START=1 and a 5 s timeout: opening a session never starts the runtime.
+    const h = rt.problem ? { error: rt.problem } : await rt.health(ctx.signal).catch((e) => ({ error: String(e) }));
+    if (resolveMode(setting, h).mode !== "runtime" || "error" in h) {
+      runtimeDown = rt.problem ? `runtime unavailable: ${rt.problem}` : "runtime down — start it with `just lu-start`";
+      if (ctx.hasUI) ctx.ui.notify(`Luuna: ${runtimeDown}; this session uses local mode.`, "warning");
+      // mode "runtime": keep lu_runtime so the model gets an actionable error instead of a missing tool.
+      return setRuntimeTool(setting === "runtime");
+    }
+    setRuntimeTool(true);
+    mode = "runtime";
+    runtime = rt;
+    health = h;
+    const projectId = await resolveProjectId(rt, ctx.cwd, ctx.signal).catch(() => undefined);
+    warnings = await preflight(rt, root, { health: h, project: projectId }).catch(() => []);
+    watch?.start(ctx);
+  }
+
+  /** Register lu_runtime the first time it is wanted, and keep it active only while wanted (Pi registers tools after load). */
+  function setRuntimeTool(on: boolean) {
+    if (on && !runtimeToolRegistered) {
+      registerRuntimeTools(pi, {
+        client: () => host.runtime!(),
+        agentName,
+        humanName: () => approver,
+        autonomy: () => autonomy,
+        onDelegated: (plan, note) => watch?.watcher.noteDelegation(plan, note),
+        downReason: () => (runtimeDown ? `${runtimeDown}, then start a new Pi session` : undefined),
+      });
+      runtimeToolRegistered = true;
+    }
+    if (!runtimeToolRegistered) return;
+    const active = pi.getActiveTools?.() ?? [];
+    const has = active.includes(RUNTIME_TOOL);
+    if (on && !has) pi.setActiveTools([...active, RUNTIME_TOOL]);
+    else if (!on && has) pi.setActiveTools(active.filter((n) => n !== RUNTIME_TOOL));
+  }
 
   // Reload from disk for every user turn, including the first turn after compaction.
   // Another Pi session or Luuna itself may have changed the work between turns.
@@ -141,6 +250,15 @@ export function createLuuna(pi: ExtensionAPI): LuunaHost {
         if (harmless(words)) continue;
         if (!client || !ctx.isProjectTrusted()) {
           return { block: true, reason: `Luuna is unavailable in this Pi session: ${host.blocked(ctx) ?? problem ?? "lu not available"}.` };
+        }
+        if (mode === "runtime") {
+          const rule = runtimeRule(words);
+          if (rule?.forbidden) return { block: true, reason: `\`lu ${words.slice(0, 2).join(" ")}\` is forbidden for the agent: ${rule.forbidden}` };
+          if (rule?.human === "confirm") {
+            const how = autonomy === "full" ? "it runs there under the full-autonomy rules (plan approve uses the plan's hash and the configured approver)" : "it asks a person to confirm";
+            return { block: true, reason: `Call \`lu ${words.slice(0, 2).join(" ")}\` through the lu_runtime tool, not bash: ${how}.` };
+          }
+          if (rule) continue;
         }
         if (!(await client.isLocal(words, root))) {
           return {
@@ -195,6 +313,15 @@ export function createLuuna(pi: ExtensionAPI): LuunaHost {
       if (why || !client || !bin) return refused(why ?? "lu not available");
       if (args.length === 0 || args[0]!.startsWith("-")) return refused("Name a lu verb, for example tickets ready.");
       const ws = await project(ctx.cwd);
+      if (mode === "runtime" && runtime) {
+        const rule = runtimeRule([...args]);
+        if (rule?.forbidden) return refused(`\`lu ${args.slice(0, 2).join(" ")}\` is forbidden for the agent: ${rule.forbidden}`);
+        if (rule?.human === "confirm") return refused(`Call \`lu ${args.slice(0, 2).join(" ")}\` through the lu_runtime tool.`);
+        if (rule) {
+          const r = await runtime.run([...args], { signal: opts.signal, timeoutMs: opts.timeoutMs });
+          return { code: r.code, stdout: r.stdout, stderr: r.stderr, timedOut: r.timedOut ?? false };
+        }
+      }
       if (!(await client.isLocal(args, ws.root))) {
         return refused(`\`lu ${args.slice(0, 2).join(" ")}\` needs the Luuna runtime, which this extension never uses.`);
       }
@@ -208,10 +335,19 @@ export function createLuuna(pi: ExtensionAPI): LuunaHost {
     },
     // The context section reloads before every turn, so a refresh only has to redraw the footer.
     refresh: (ctx) => status(ctx),
+    mode: () => mode,
+    runtime: () => (mode === "runtime" ? runtime : undefined),
+    warnings: () => warnings,
   };
 
-  registerDashboard(pi, host);
+  // The watcher redraws the footer (the only status line) when the run counts change.
+  watch = createRuntimeWatch(pi, host, (ctx) => void status(ctx).catch(() => {}));
+  registerDashboard(pi, host, () => host.runtime!());
   registerInit(pi, host);
   registerWorkflow(pi, host);
+  registerRunEntryRenderer(pi);
+  // lu_runtime is registered in session_start, only when the session uses (or is set to) runtime mode.
+  registerShipCommand(pi, { client: () => host.runtime!(), autonomy: () => autonomy, approver: () => approver });
+  registerRunsCommand(pi, host);
   return host;
 }

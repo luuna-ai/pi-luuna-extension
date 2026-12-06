@@ -69,5 +69,19 @@ optional Pi registration.
 
 ## What needs the Luuna runtime
 
-Plans, runs, explore, repositories, baselines and publishing live in the runtime (`lu` without a
-local verb, or the desktop app). Point the person there; this Pi setup cannot reach them.
+Plans, runs, scouts, baselines and publishing live in the runtime. The extension has two modes,
+chosen by `mode` in `<agent-dir>/luuna.json` or a trusted project's `.pi/luuna.json`:
+
+- `auto` (default): runtime mode when `lu health` answers ok, local mode otherwise.
+- `runtime`: runtime mode, falling back to local (with a warning) when the runtime is unavailable.
+- `local`: local verbs only, as before v0.4.0; the runtime is never used.
+
+In runtime mode the agent drives the runtime through one tool, `lu_runtime` (the `luuna-runtime`
+skill), and a background watcher polls runs every `watch.intervalMs` (default 15000, 2000-600000).
+`autonomy` is `full` by default: the policy approves first, otherwise the agent approves as the
+`approver` named in settings, and nothing waits on a dialog; `watch.wakeAgent` (on with full
+autonomy) wakes the agent when a run settles. `supervised` puts a confirmation dialog in front of
+plan approve, publish, cancel and ticket edits. The person's part is one-time and end-of-line:
+writing the approval policy (`lu set-approval-policy … --as <name>`) and `approver` once, and
+merging pull requests. A stale runtime build is fixed with
+`python3 ~/.config/luuna/launch.py build && just lu-restart`; check `lu health` for the new hash.

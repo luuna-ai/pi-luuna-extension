@@ -33,7 +33,7 @@ test.after(() => {
 test("defaults: workflows on, sent at once, no configured checks, nothing read", () => {
   const { ctx } = setup();
   const r = loadSettings(ctx);
-  assert.deepEqual(r.settings, { workflow: { enabled: true, deliver: "send", checks: [] } });
+  assert.deepEqual(r.settings, { workflow: { enabled: true, deliver: "send", checks: [] }, mode: "auto", autonomy: "full", watch: { intervalMs: 15000, wakeAgent: true } });
   assert.deepEqual(r.diagnostics, []);
   assert.deepEqual(r.sources, []);
   assert.deepEqual(r.origin, {});
@@ -160,7 +160,7 @@ test("a byte-order mark is accepted, and results never share DEFAULT_SETTINGS", 
   assert.deepEqual(r.diagnostics, []);
   r.settings.workflow.enabled = false;
   r.settings.workflow.checks!.push("mutated");
-  assert.deepEqual(DEFAULT_SETTINGS, { workflow: { enabled: true, deliver: "send", checks: [] } });
+  assert.deepEqual(DEFAULT_SETTINGS, { workflow: { enabled: true, deliver: "send", checks: [] }, mode: "auto", autonomy: "full", watch: { intervalMs: 15000, wakeAgent: true } });
 });
 
 test('a project may turn "send" into "insert", but not a global "insert" back into "send"', () => {
@@ -185,4 +185,30 @@ test('a project may turn "send" into "insert", but not a global "insert" back in
 
   const same = setup({ global: JSON.stringify({ workflow: { deliver: "send" } }), project: JSON.stringify({ workflow: { deliver: "send" } }) });
   assert.deepEqual(loadSettings(same.ctx).diagnostics, []);
+});
+
+test("mode, watch, autonomy and approver: valid values, bad values, and what a project file may not do", () => {
+  const { ctx } = setup({
+    global: JSON.stringify({ mode: "runtime", autonomy: "supervised", approver: "Owner Name", watch: { intervalMs: 5000 } }),
+    project: JSON.stringify({ autonomy: "full", approver: "Someone Else", mode: "bogus", watch: { wakeAgent: "yes", extra: 1 } }),
+  });
+  const r = loadSettings(ctx);
+  assert.equal(r.settings.mode, "runtime");
+  assert.equal(r.settings.autonomy, "supervised");
+  assert.equal(r.settings.approver, "Owner Name");
+  assert.deepEqual(r.settings.watch, { intervalMs: 5000, wakeAgent: false });
+  const text = r.diagnostics.join("\n");
+  assert.match(text, /autonomy "full" ignored/);
+  assert.match(text, /approver ignored: only the owner's global file/);
+  assert.match(text, /mode must be/);
+  assert.match(text, /watch\.wakeAgent must be/);
+  assert.match(text, /unknown key "watch\.extra"/);
+});
+
+test("approver rejects an agent identity; full autonomy wakes the agent by default", () => {
+  const { ctx } = setup({ global: JSON.stringify({ approver: "agent:pi" }) });
+  const r = loadSettings(ctx);
+  assert.equal(r.settings.approver, undefined);
+  assert.equal(r.settings.watch?.wakeAgent, true);
+  assert.match(r.diagnostics.join("\n"), /approver must be/);
 });

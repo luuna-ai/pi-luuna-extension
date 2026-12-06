@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.4.0] - 2026-12-06
+
+- Runtime mode: when the Luuna runtime answers `lu health`, the agent drives work through it (adopt,
+  scout, approve, implement, validate, review, repair, publish) and never writes the code itself.
+  `mode` in `luuna.json` is `auto` (default), `runtime` or `local`; local mode is unchanged.
+- Full autonomy by default (`autonomy: "full"`): the standing policy approves first, otherwise the
+  agent approves as the configured `approver`; publish, cancel and ticket edits run without a
+  dialog. `autonomy: "supervised"` keeps a confirmation dialog for each. Only writing the policy and
+  approver (once) and merging stay with a person.
+- One model tool, `lu_runtime`: allowlisted runtime verbs, `run follow` (streams a run's phases; Esc
+  stops following, not the run) and `dogfood` (files a pain point as a `dogfood` bug ticket with the
+  run id and exact output). Forbidden verbs such as `set-approval-policy` are refused.
+- A background run watcher (`watch.intervalMs`, default 15000; `watch.wakeAgent`, on with full
+  autonomy): a widget and status line for active runs, a notification and a result card when a run
+  settles, a follow-up that keeps the agent driving, and a queue for a fifth run.
+- `/luuna-ship <issue-or-ticket>` sends the agent the runtime workflow after a preflight; `/luuna-runs`
+  lists this project's runs. Preflight warnings (stale launcher build, no passing baseline, off the
+  default branch, uncommitted store files, active-run count) go into the context and the footer:
+  `luuna · <repo> · runtime <hash8> · N runs · M ready`.
+- `/luuna` shows the runtime's health, build hash and active runs in runtime mode; `u` (or
+  `/luuna runs`) opens this project's runs, newest first, and enter shows `lu run show` with the
+  latest events. It uses only read-only runtime verbs.
+- New `luuna-runtime` skill (the flow, autonomy, the lessons from building Luuna with Luuna as symptom
+  and what to do) and a `/luuna-drive` prompt. The `luuna` and `luuna-config` skills describe both
+  modes.
+
 ## [0.3.0] - 2026-12-05
 
 - `/luuna` is an interactive dashboard in interactive Pi: ready tickets (details, claim, start a

@@ -4,11 +4,18 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { delimiter, join } from "node:path";
+import { tmpdir } from "node:os";
 import luuna, { createLuuna } from "../extensions/luuna/index.ts";
 import { LU, scratchRepo } from "./helpers.ts";
+
+// These tests describe local mode. Pin it with an agent directory of their own, so a Luuna runtime
+// running on this machine (auto mode) and the person's own settings do not change them.
+const testAgentDir = mkdtempSync(join(tmpdir(), "pi-luuna-ext-agent-"));
+writeFileSync(join(testAgentDir, "luuna.json"), JSON.stringify({ mode: "local" }));
+process.env.PI_CODING_AGENT_DIR = testAgentDir;
 
 type Handler = (event: any, ctx: any) => any;
 

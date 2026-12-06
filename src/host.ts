@@ -8,6 +8,8 @@
  */
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { LuResult } from "./lu.ts";
+import type { Mode } from "./mode.ts";
+import type { RuntimeClient } from "./runtime-client.ts";
 
 export interface HostRunOptions {
   stdin?: string;
@@ -53,4 +55,13 @@ export interface LuunaHost {
    * redraws the footer and the next turn picks up the new context.
    */
   refresh(ctx: ExtensionContext): Promise<void>;
+  /**
+   * "runtime" when this session drives the Luuna runtime (docs/runtime-mode.md), "local" otherwise.
+   * Resolved in session_start from the `mode` setting and `lu health`. Optional so stand-in hosts stay valid.
+   */
+  mode?(): Mode;
+  /** The runtime client, only in runtime mode in a trusted project; otherwise undefined. */
+  runtime?(): RuntimeClient | undefined;
+  /** Preflight warnings from the last session_start or refresh in runtime mode. */
+  warnings?(): readonly string[];
 }

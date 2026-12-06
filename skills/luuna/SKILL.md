@@ -53,9 +53,12 @@ configured check, the ticket or a file in the repository says otherwise.
   `--as` with any other value is refused; leave it out and the extension adds yours where needed.
 - Intent belongs to the person. Read it, ask about it (`ask <id> "<question>"`), propose
   (`propose`, `sprout`); never try to accept, commit, adopt or act as a human.
-- Plans, runs, explore, repos and publishing need the Luuna runtime, which this setup does not use.
-  If the user asks for them, say they are not available here and offer the local equivalent
-  (for a plan: `lu_tickets breakdown`; for a review: do it in this session).
+- Plans, runs, scouts, baselines and publishing live in the Luuna runtime. In **runtime mode**
+  (the footer says `runtime <hash>`), use the `luuna-runtime` skill: drive the work through
+  `lu_runtime` (verbs, `run follow`, `dogfood`), and do not implement the change yourself. In
+  **local mode** (the footer says `local`: no runtime answered, or `mode` is `local`), they are not
+  available; offer the local equivalent (for a plan: `lu_tickets breakdown`; for a review: do it
+  in this session).
 - Deleting, archiving, compacting, pruning and doctor repairs (`doctor --fix`) ask the person to
   confirm first, and are refused when there is no UI. Accept a no; do not work around it.
 - If the tools say the project is not trusted, tell the person to trust it in Pi. If they say the
