@@ -218,7 +218,7 @@ test("U2: a baseline run shows its checks and real duration, not workflow phases
   assert.match(lines[0]!, /^✗ baseline 7ab93004 failed 1m35s/);
   assert.ok(!lines.some((l) => /scout|implement|━/.test(l)), lines.join("\n"));
   assert.match(lines[1]!, /├─ ✓\s+typecheck\s+passed\s+12s/);
-  assert.match(lines[2]!, /└─ ✗\s+npm-test\s+failed \(exit code 1\)\s+1m20s/);
+  assert.match(lines[2]!, /└─ ✗\s+npm-test\s+failed \(exit 1\)\s+1m20s/);
   const sc = resultLines({ text: "", details: { state: { run: RUN, kind: "scouting", phases, events: 2, scouts: { code: { state: "succeeded" }, risk: { state: "failed", reason: "touches ship gate" } } }, ended: true }, expanded: false, isPartial: false }, plainTheme);
   assert.match(sc[1]!, /├─ ✓\s+code/);
   assert.match(sc[2]!, /└─ ✗\s+risk\s+failed \(touches ship gate\)/);
@@ -227,7 +227,7 @@ test("U2: a baseline run shows its checks and real duration, not workflow phases
 test("U3: a long stop reason becomes one row per check plus one fix line", () => {
   const reason = "npm-ci: Failed (exit code 1); npm-test: Blocked (missing dependency @earendil-works/pi-tui). Install the dependency in the recipe, then rerun the baseline. See the recipe docs for details.";
   const split = splitReason(reason);
-  assert.deepEqual(split.checks.map((c) => [c.name, c.state, c.detail]), [["npm-ci", "failed", "exit 1"], ["npm-test", "blocked", "missing dependency @earendil-works/pi-tui"]]);
+  assert.deepEqual(split.checks.map((c) => [c.name, c.state, c.detail]), [["npm-ci", "failed", "exit code 1"], ["npm-test", "blocked", "missing dependency @earendil-works/pi-tui"]]);
   const phases = { scout: "pending", plan: "pending", implement: "pending", validate: "failed", review: "pending", repair: "pending", publish: "pending" };
   const lines = resultLines({ text: "", details: { state: { run: RUN, kind: "baseline", phases, events: 3, stopped: reason }, ended: true }, expanded: false, isPartial: false }, plainTheme);
   assert.match(lines[1]!, /├─ ✗\s+npm-ci\s+failed \(exit 1\)/);
@@ -248,6 +248,56 @@ test("U5: common wrong forms map to the real verb; other refusals end with the e
   const retry = refused.split("\n").at(-1)!;
   assert.match(retry, /^retry: /);
   assert.deepEqual(JSON.parse(retry.slice(7)), { args: ["scouting", "41965dbf"] });
+});
+
+/** Replay real `lu run events --json` through the follow state, as `lu run follow` would stream them. */
+async function replay(events: any[], runId: string) {
+  const { applyEvent, newFollowState } = await import("../src/runtime-tools.ts");
+  const st = newFollowState(runId);
+  for (const e of events) applyEvent(st, { seq: e.sequence, kind: e.type, at: e.timestamp, payload: e.payload });
+  return st;
+}
+
+test("real data: a failed baseline shows ✗ npm-ci and ⊘ npm-test, one fix line, no workflow phases", async () => {
+  const { REAL3 } = await import("./real-runtime-json-3.ts");
+  const st = await replay(REAL3.baselineFailedEvents!, "00c76809-28c5-4488-ab6b-673d89cc06d5");
+  assert.equal(st.kind, "baseline");
+  assert.deepEqual(Object.keys(st.checks!), ["npm-ci", "npm-test"]);
+  const lines = resultLines({ text: "", details: { state: st, ended: true }, expanded: false, isPartial: false }, plainTheme);
+  noUuid(lines);
+  assert.match(lines[0]!, /^✗ baseline 00c76809 failed/);
+  assert.match(lines[1]!, /├─ ✗\s+npm-ci\s+failed \(exit 1\)/);
+  assert.match(lines[2]!, /└─ ⊘\s+npm-test\s+blocked: missing dependency @earendil-works\/pi-tui 5s/);
+  const fix = lines.find((l) => l.trim().startsWith("fix:"))!;
+  assert.match(fix, /fix: add a dependency-preparation recipe before the tests in the manifest$/);
+  assert.equal(lines.filter((l) => l.trim().startsWith("fix:")).length, 1);
+  assert.ok(!lines.some((l) => /scout|implement|━/.test(l)), lines.join("\n"));
+  assert.ok(lines.length <= 6, lines.join("\n"));
+  // The rest of the runtime's reason is behind expand.
+  const all = resultLines({ text: "", details: { state: st, ended: true }, expanded: true, isPartial: false }, plainTheme);
+  assert.ok(all.join(" ").replace(/\s+/g, " ").includes("lu repos tidy --stash"), all.join("\n"));
+});
+
+test("real data: a passed baseline shows its checks with real durations", async () => {
+  const { REAL3 } = await import("./real-runtime-json-3.ts");
+  const st = await replay(REAL3.baselinePassedEvents!, "cba0ad6f-0000-0000-0000-000000000000");
+  const lines = resultLines({ text: "", details: { state: st, ended: true }, expanded: false, isPartial: false }, plainTheme);
+  assert.match(lines[0]!, /^✓ baseline cba0ad6f succeeded/);
+  assert.match(lines[1]!, /├─ ✓\s+npm-install\s+passed 20s/);
+  assert.match(lines[2]!, /└─ ✓\s+npm-test\s+passed 6s/);
+  assert.match(lines.at(-1)!, /2\/2 passed/);
+});
+
+test("real data: a settled scouting shows its scouts (valid/invalid) and the policy-approved plan", async () => {
+  const { REAL3 } = await import("./real-runtime-json-3.ts");
+  const st = await replay(REAL3.scoutingSettledEvents!, "scouting-41965dbf-eec5-424b-8d6c-7fbc61f5601a");
+  assert.equal(st.kind, "scouting");
+  const lines = resultLines({ text: "", details: { state: st, ended: true }, expanded: false, isPartial: false }, plainTheme);
+  noUuid(lines);
+  assert.match(lines[0]!, /^✓ scouting 41965dbf succeeded .*\$0\.29/);
+  assert.ok(lines.some((l) => /✓\s+expertise\s+valid 1m07s/.test(l)), lines.join("\n"));
+  assert.ok(lines.some((l) => /✗\s+code-paths\s+invalid \(proposal\.paths\[18\] is not a relative path\)/.test(l)), lines.join("\n"));
+  assert.ok(lines.some((l) => /plan 153f4c95 hash 57005e6f ✓ approved by policy/.test(l)), lines.join("\n"));
 });
 
 test("U4: the widget cuts the title, never the state", () => {

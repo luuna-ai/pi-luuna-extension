@@ -69,6 +69,8 @@ export interface RunWatcherDeps {
    * own, so the counts are never shown twice ("· 0 executing · 0 ready 0 executing ·").
    */
   onChange?: (ctx: ExtensionContext) => void;
+  /** Where notifications go: autonomy's notify (quiet hours queue them for /luuna-today); default ctx.ui.notify. */
+  notify?: (ctx: ExtensionContext, text: string, level: "info" | "warning" | "error") => void;
 }
 
 export interface RunWatcher {
@@ -331,7 +333,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     const level = outcome === "success" ? "info" : outcome === "cancelled" ? "warning" : "error";
     const summary = `Luuna run ${shortId(run.id)} (${run.kind}) ${finalState}${prUrl ? `: ${prUrl}` : ""}${stopReason ? ` (${stopReason})` : ""}${delegation ? `; plan ${delegation}` : ""}`;
     if (run.ticket && titles.has(run.ticket)) card.title = titles.get(run.ticket);
-    ui((c) => c.ui.notify(cardLines(card).join("\n"), level));
+    ui((c) => (deps.notify ? deps.notify(c, cardLines(card).join("\n"), level) : c.ui.notify(cardLines(card).join("\n"), level)));
     if (gen !== generation || !pi) return;
     pi.appendEntry<RunResultCard>(RUN_ENTRY_TYPE, card);
     if (deps.settings().wakeAgent) {
@@ -379,7 +381,7 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     for (const r of next.values()) {
       if (needsPerson(r.state) && !flagged.has(r.id)) {
         flagged.add(r.id);
-        ui((c) => c.ui.notify(`${ICON.waiting} luuna run ${shortId(r.id)} · ${r.kind}${r.ticket ? ` · ${ticketLabel(r.ticket, titles)}` : ""}\n  needs you: ${waitingFor(r.state)}\n  next: lu run show ${shortId(r.id)}`, "warning"));
+        ui((c) => (deps.notify ?? ((x: ExtensionContext, m: string, l: "info" | "warning" | "error") => x.ui.notify(m, l)))(c, `${ICON.waiting} luuna run ${shortId(r.id)} · ${r.kind}${r.ticket ? ` · ${ticketLabel(r.ticket, titles)}` : ""}\n  needs you: ${waitingFor(r.state)}\n  next: lu run show ${shortId(r.id)}`, "warning"));
       }
     }
     known = next;
@@ -550,12 +552,12 @@ async function lookupProject(client: ProjectLookupClient, cwd: string, signal?: 
  * session_shutdown. The client, project and watch settings are read fresh on every start, and the
  * run state is rebuilt from the runtime, never carried over from a previous session.
  */
-export function createRuntimeWatch(pi: ExtensionAPI, host: LuunaHost, onChange?: (ctx: ExtensionContext) => void): { start(ctx: ExtensionContext): void; stop(): void; watcher: RunWatcher } {
+export function createRuntimeWatch(pi: ExtensionAPI, host: LuunaHost, onChange?: (ctx: ExtensionContext) => void, notify?: RunWatcherDeps["notify"]): { start(ctx: ExtensionContext): void; stop(): void; watcher: RunWatcher } {
   let project: string | undefined;
   // The defaults of src/settings.ts: wakeAgent is true with autonomy "full" (the default); loadSettings overrides.
   let settings = { intervalMs: 15_000, wakeAgent: true };
   let gen = 0;
-  const watcher = createRunWatcher({ client: () => host.runtime?.(), project: () => project, settings: () => settings, onChange });
+  const watcher = createRunWatcher({ client: () => host.runtime?.(), project: () => project, settings: () => settings, onChange, notify });
   return {
     watcher,
     start(ctx) {

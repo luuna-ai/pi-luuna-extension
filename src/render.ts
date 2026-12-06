@@ -40,7 +40,7 @@ export interface StateLook {
   label: string;
 }
 
-const SUCCESS = /^(succeeded|success|completed|complete|done|published|merged|passed|approved|settled|ok)$/i;
+const SUCCESS = /^(succeeded|success|completed|complete|done|published|merged|passed|approved|settled|valid|ok)$/i;
 const CANCELLED = /^(cancelled|canceled|aborted|stopped|abandoned|superseded|expired|interrupted)$/i;
 const FAILED = /fail|error|reject|blocked|invalid|timed_out/i;
 

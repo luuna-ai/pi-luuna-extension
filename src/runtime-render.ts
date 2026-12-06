@@ -80,27 +80,81 @@ export interface CheckLine {
   detail?: string;
 }
 
+/** Split on a separator only outside parentheses: "a (x; y); b" -> ["a (x; y)", "b"]. */
+export function splitTop(text: string, sep = ";"): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let cur = "";
+  for (const ch of text) {
+    if (ch === "(") depth++;
+    if (ch === ")") depth = Math.max(0, depth - 1);
+    if (ch === sep && depth === 0) {
+      out.push(cur.trim());
+      cur = "";
+    } else cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+/** "State (detail with (nested) parts)" -> [state, detail, after]; undefined without a leading word. */
+function stateAndDetail(s: string): [string, string | undefined, string] | undefined {
+  const m = /^([A-Za-z_ ]+?)\s*(\(|$|[.:])/.exec(s);
+  if (!m) return undefined;
+  const state = m[1]!;
+  if (m[2] !== "(") return [state, undefined, s.slice(m[0].length).trim()];
+  let depth = 0;
+  const start = m[0].length - 1;
+  for (let i = start; i < s.length; i++) {
+    if (s[i] === "(") depth++;
+    if (s[i] === ")" && --depth === 0) return [state, s.slice(start + 1, i), s.slice(i + 1).replace(/^[.:]?\s*/, "")];
+  }
+  return [state, s.slice(start + 1), ""];
+}
+
 /**
- * The runtime's long stop reason, split: "npm-ci: Failed (exit code 1); npm-test: Blocked (missing
- * dependency x). Install the dependency and rerun." -> one row per check, and the remaining sentences.
+ * The runtime's long stop reason, split (real shape, test/real-runtime-json-3.ts):
+ * "npm-ci: Failed (exit code 1); npm-test: Blocked (missing dependency: … (Cannot find module); add a
+ * … recipe …); the checks ran in a temporary worktree …; if the checks need them, run lu repos tidy …"
+ * -> one row per check, and the remaining clauses. Semicolons inside parentheses stay with their check.
  */
 export function splitReason(reason: string): { checks: CheckLine[]; rest: string } {
   const checks: CheckLine[] = [];
   const rest: string[] = [];
-  const text = reason.replace(/^stopped:\s*/i, "");
-  for (const part of text.split(/;\s+/)) {
-    const m = /^\s*(?:check\s+)?([\w./@-]+):\s*([A-Za-z_ ]+?)(?:\s*\(([^)]*)\))?(?:[.:]\s*(.*))?$/s.exec(part);
-    if (m && /^(fail|block|pass|error|timed|skip|cancel|succeed)/i.test(m[2]!)) {
-      checks.push({ name: m[1]!, state: m[2]!.trim().toLowerCase().replace(/ /g, "_"), detail: m[3]?.replace(/exit code/i, "exit") });
-      if (m[4]) rest.push(m[4]);
+  for (const part of splitTop(reason.replace(/^stopped:\s*/i, ""))) {
+    const m = /^(?:check\s+)?([\w./@-]+):\s*(.*)$/s.exec(part);
+    const sd = m ? stateAndDetail(m[2]!) : undefined;
+    if (m && sd && /^(fail|block|pass|error|timed|skip|cancel|succeed)/i.test(sd[0])) {
+      checks.push({ name: m[1]!, state: sd[0].trim().toLowerCase().replace(/ /g, "_"), detail: sd[1] });
+      if (sd[2]) rest.push(sd[2]);
     } else rest.push(part);
   }
   return { checks, rest: rest.join("; ").trim() };
 }
 
+/** A check's detail, short: the clause before any parenthesis or semicolon; "exit code 1" -> "exit 1". */
+export function shortDetail(detail: string): string {
+  const head = splitTop(detail)[0] ?? detail;
+  return head
+    .replace(/\s*\(.*$/s, "")
+    .replace(/exit code/i, "exit")
+    .replace(/`/g, "")
+    .replace(/^missing dependency: package (\S+) is not installed$/i, "missing dependency $1")
+    .trim();
+}
+
+/** What to do, from the runtime's words: an explicit remediation, else the first imperative clause. */
+export function fixOf(remediation: string | undefined, details: string[], rest: string): string | undefined {
+  const imperative = /^(?:if [^,]+,\s*)?(run|add|install|set|start|rerun|remove|create|commit|tidy)\b/i;
+  const clauses = [...details.flatMap((d) => splitTop(d).slice(1)), ...splitTop(rest)];
+  const pick = remediation ?? clauses.find((c) => imperative.test(c));
+  if (!pick) return undefined;
+  return pick.replace(/\s*\([^()]*(\([^()]*\)[^()]*)*\)/g, "").replace(/,?\s+since\b.*$/s, "").replace(/`/g, "").split(/(?<=\.)\s+/)[0]!.replace(/\.$/, "").trim();
+}
+
 function checkRow(c: { name: string; state: string; detail?: string; ms?: number }, th: Th): string[] {
   const l = stateLook(c.state);
-  const short = c.detail ? clip(shortenIds(c.detail), 60) : "";
+  const short = c.detail ? clip(shortenIds(shortDetail(c.detail)), 80) : "";
   const label = /block/.test(c.state) && short ? `${l.label}: ${short}` : short ? `${l.label} (${short})` : l.label;
   // The duration rides with the label: a separate column would sit past the longest reason and get cut.
   return [th.fg(l.color, l.icon), th.fg("text", c.name), th.fg(l.color, label) + (c.ms ? th.fg("dim", ` ${duration(c.ms)}`) : "")];
@@ -121,7 +175,9 @@ function followCard(st: J, v: ResultView, th: Th): Card {
   const state = failed ? "failed" : v.isPartial || active ? "running" : v.details.ended === false ? "paused" : allDone ? "succeeded" : "waiting";
   const look = stateLook(state);
   const run = shortId(s(st.run) ?? "?");
-  const meta = [st.elapsedMs ? duration(st.elapsedMs) : "", typeof st.costUsd === "number" ? money(st.costUsd) : ""].filter(Boolean).join(" · ");
+  const span = Date.parse(s(st.lastAt) ?? "") - Date.parse(s(st.firstAt) ?? "");
+  const elapsed = st.elapsedMs ?? (Number.isFinite(span) && span > 0 ? span : undefined);
+  const meta = [elapsed ? duration(elapsed) : "", typeof st.costUsd === "number" ? money(st.costUsd) : ""].filter(Boolean).join(" · ");
   const title = `${kind && !isWorkflow ? kind : "run"} ${run}`;
   const head = `${th.fg(look.color, look.icon)} ${th.fg("accent", th.bold(title))} ${th.fg(look.color, v.isPartial ? "following" : look.label)}${meta ? ` ${th.fg("dim", meta)}` : ""}`;
   const body: string[] = [];
@@ -131,7 +187,7 @@ function followCard(st: J, v: ResultView, th: Th): Card {
   const checks = new Map<string, { name: string; state: string; detail?: string; ms?: number }>();
   for (const [name, c] of Object.entries(o(st.checks))) checks.set(name, { name, state: s(c.status) ?? "?", detail: s(c.reason), ms: c.ms });
   for (const c of split.checks) checks.set(c.name, { ...checks.get(c.name), ...c, ms: checks.get(c.name)?.ms });
-  const scouts = Object.entries(o(st.scouts)).map(([area, sc]: [string, any]) => ({ name: area, state: s(sc.state) ?? "?", detail: s(sc.reason) }));
+  const scouts = Object.entries(o(st.scouts)).map(([area, sc]: [string, any]) => ({ name: area, state: s(sc.state) ?? "?", detail: s(sc.reason), ms: sc.ms }));
   let foot: string;
   if (isWorkflow) {
     body.push(...(v.expanded ? tree(shown.map(([p, ps]) => phaseRow(p, ps, th)), th) : [phaseBar(phases, th)]));
@@ -141,7 +197,13 @@ function followCard(st: J, v: ResultView, th: Th): Card {
   } else if (/scout|explor/.test(kind)) {
     const ok = scouts.filter((c) => stateLook(c.state).color === "success").length;
     body.push(...(scouts.length ? windowed(tree(columns(scouts.map((c) => checkRow(c, th)), 1), th), v, th) : [th.fg("dim", v.isPartial ? "scouts running…" : "no scout results seen")]));
-    foot = `${ok}/${scouts.length} scouts`;
+    const plan = o(st.plan);
+    if (plan.id) {
+      const by = s(plan.approvedBy);
+      const appr = !by ? th.fg("dim", "not approved yet") : by.startsWith("policy:") ? th.fg("success", `${ICON.success} approved by policy`) : th.fg("warning", `${ICON.warn} approved by ${by}`);
+      body.push(`${th.fg("muted", "plan")} ${th.fg("accent", sid(plan.id))} ${th.fg("dim", `hash ${h8(plan.hash)}`)} ${appr}`);
+    }
+    foot = `${ok}/${scouts.length} scouts${plan.id ? ` · plan ${sid(plan.id)}` : ""}`;
   } else {
     const list = [...checks.values()];
     const passed = list.filter((c) => stateLook(c.state).color === "success").length;
@@ -151,9 +213,9 @@ function followCard(st: J, v: ResultView, th: Th): Card {
   const pr = s(v.details.pr);
   if (pr) body.push(`${th.fg("success", ICON.pr)} ${th.fg("accent", pr)} ${th.fg("dim", "(merge is yours)")}`);
   if (reason && !split.checks.length) body.push(...failureLines({ headline: `stopped: ${split.rest || reason}` }, th).map((l) => clip(l, 200)));
-  const fixText = s(st.remediation) ?? (split.checks.length ? split.rest : "");
-  if (fixText) body.push(`${th.fg("muted", "fix:")} ${th.fg("dim", clip(firstSentence(fixText), 120))}`);
-  if (v.expanded && fixText && fixText.length > firstSentence(fixText).length + 2) body.push(...wrap(shortenIds(fixText), 100).map((l) => th.fg("dim", l)));
+  const fix = fixOf(s(st.remediation), [...checks.values()].map((c) => c.detail ?? ""), split.rest);
+  if (fix) body.push(`${th.fg("muted", "fix:")} ${th.fg("dim", clip(shortenIds(fix), 120))}`);
+  if (v.expanded && reason) body.push(section("Runtime reason"), ...wrap(shortenIds(reason), 100).map((l) => th.fg("dim", l)));
   if (v.expanded && st.last) body.push(th.fg("dim", `last event: ${st.last} (${st.events ?? 0} events)`));
   if (v.expanded && !v.isPartial) {
     const tail = v.text.split("\n").filter((l) => l && !/^(run \S+$|\[.\] |last event: )/.test(l));
@@ -296,9 +358,9 @@ export function resultCard(v: ResultView, th: Th): Card {
   }
   if (v.isPartial) return bare(th.fg("dim", `${ICON.executing} working…`));
   const refused = s(d.refused);
-  if (refused && ["not-allowlisted", "usage", "run-kind", "scout-follow"].includes(refused)) {
+  if (refused && ["not-allowlisted", "usage", "run-kind", "scout-follow", "forbidden", "autonomy"].includes(refused)) {
     const lines = v.text.split("\n").filter(Boolean);
-    const retry = lines.find((l) => l.startsWith("retry: "));
+    const retry = d.retry ? `retry: ${JSON.stringify(d.retry)}` : lines.find((l) => l.startsWith("retry: "));
     const headline = firstSentence(lines[0] ?? "refused").replace(/`/g, "");
     let fix: string | undefined;
     try {

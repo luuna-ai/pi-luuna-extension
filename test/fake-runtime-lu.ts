@@ -22,6 +22,11 @@
  *                                   exit 1 "hash mismatch" unless H === state.plan.hash (FAKE_PLAN.hash)
  *   publication <run> --json     -> state.publication, or {run_id,state:"published",pr_url:".../pull/7"}
  *   run artifact <run> <name>    -> plain text state.artifacts[name] (FAKE_ARTIFACTS), exit 1 if missing
+ *   tickets create <project> --title T --intent I --label L --json -> {id:"ticket-fake-N",project_id,...};
+ *                                   exit 1 "project not found: <p>" unless <p> is in state.projects
+ *   tickets list <project> --json -> state.tickets of that project (each {id,project_id,title,intent,labels,status})
+ *   tickets search <query> --json -> state.localTickets whose description contains the query (local store)
+ *   tickets new-issue --title T --description D --labels L --json -> {id:"local-fake-N",...} into state.localTickets
  * FAKE_FAILED_RUN_ID follows FAKE_FAILED_EVENTS: validation.failed {check,artifact}, then run.failed.
  * Anything else: exit 2 with "fake lu: unsupported <args>" on stderr.
  */
@@ -95,6 +100,12 @@ export type FakeState = {
   publication?: unknown;
   /** `run artifact <run> <name>` prints artifacts[name] as plain text. */
   artifacts?: Record<string, string>;
+  /** Projects `tickets create` accepts (default demo, luuna, pi-luuna-extension). */
+  projects?: string[];
+  /** Runtime tickets (`tickets create` appends, `tickets list` reads). */
+  tickets?: unknown[];
+  /** Local-store issues (`tickets new-issue` appends, `tickets search` reads). */
+  localTickets?: unknown[];
 };
 
 export type FakeRuntimeLu = {
@@ -159,6 +170,21 @@ else if (a === "approve-policy") {
     { rule: "require_passing_baseline", passed: true }, { rule: "max_cost_usd", passed: true } ] });
 }
 else if (a === "baselines") out(s.baselines);
+else if (a === "tickets" && b === "create") {
+  if (!(s.projects || []).includes(c)) fail("project not found: " + c);
+  s.tickets = s.tickets || [];
+  const t = { id: "ticket-fake-" + (s.tickets.length + 1), project_id: c, title: flag("--title"), intent: flag("--intent"),
+    labels: (flag("--label") || "").split(",").filter(Boolean), status: "open" };
+  s.tickets.push(t); fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(s)); out(t);
+}
+else if (a === "tickets" && b === "list") out((s.tickets || []).filter((t) => !c || t.project_id === c));
+else if (a === "tickets" && b === "search") { const q = c || ""; out((s.localTickets || []).filter((t) => (t.description || "").includes(q))); }
+else if (a === "tickets" && b === "new-issue") {
+  s.localTickets = s.localTickets || [];
+  const t = { id: "local-fake-" + (s.localTickets.length + 1), title: flag("--title"), description: flag("--description"),
+    labels: (flag("--labels") || "").split(",").filter(Boolean), status: "open" };
+  s.localTickets.push(t); fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(s)); out(t);
+}
 else fail("fake lu: unsupported " + args.join(" "), 2);
 `;
 
@@ -175,7 +201,8 @@ export function fakeRuntimeLu(state: FakeState = {}): FakeRuntimeLu {
   let full: FakeState = {
     health: FAKE_HEALTH, down: false, runs: FAKE_RUNS, events: { [FAKE_RUN_ID]: FAKE_EVENTS, [FAKE_FAILED_RUN_ID]: FAKE_FAILED_EVENTS },
     publication: undefined, artifacts: FAKE_ARTIFACTS,
-    plan: FAKE_PLAN, policy: "approved", baselines: FAKE_BASELINES, ...state,
+    plan: FAKE_PLAN, policy: "approved", baselines: FAKE_BASELINES,
+    projects: ["demo", "luuna", "pi-luuna-extension"], tickets: [], localTickets: [], ...state,
   };
   const save = () => writeFileSync(join(dir, "state.json"), JSON.stringify(full));
   save();
@@ -185,7 +212,8 @@ export function fakeRuntimeLu(state: FakeState = {}): FakeRuntimeLu {
     calls: () => readFileSync(join(dir, "calls.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)),
     envs: () => readFileSync(join(dir, "env.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)),
     set(patch) {
-      full = { ...full, ...patch };
+      // The script writes tickets into state.json; keep them.
+      full = { ...JSON.parse(readFileSync(join(dir, "state.json"), "utf8")), ...patch };
       save();
     },
   };

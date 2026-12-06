@@ -9,6 +9,7 @@
 import { Frame, Lines } from "./render.ts";
 import { callLine, resultCard } from "./runtime-render.ts";
 import { aliasOf, usageProblem } from "./runtime-usage.ts";
+import type { Owner, Sentinel } from "./sentinel.ts";
 import { runKindProblem, withDefaults } from "./runtime-defaults.ts";
 import { hasVerbSummary, scalarLines, verbSummary } from "./runtime-summaries.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -20,6 +21,10 @@ import { parseRuntimeArgs, type RunEvent, type RuntimeClient, runtimeRule, verbW
 
 export interface RuntimeToolDeps {
   client: () => RuntimeClient | undefined;
+  /** The autonomy gate (src/autonomy.ts), asked before every non-read-only verb; a refusal is returned as an error. */
+  /** The sentinel (src/sentinel.ts): the dogfood action files through it (routing, dedupe, rate cap). */
+  sentinel?: () => Pick<Sentinel, "file"> | undefined;
+  gate?: (args: string[], ctx: ExtensionContext) => Promise<{ ok: true } | { refuse: true; reason: string }>;
   /** The session's agent:<name> identity. */
   agentName: () => string;
   /** The configured approver's name, if any; otherwise the person is asked. */
@@ -335,7 +340,9 @@ export interface FollowState {
   /** Display only: check results seen in events, by check name. */
   checks?: Record<string, { status: string; reason?: string; ms?: number }>;
   /** Display only: scout results seen in events, by area. */
-  scouts?: Record<string, { state: string; reason?: string }>;
+  scouts?: Record<string, { state: string; reason?: string; ms?: number }>;
+  /** Display only: the plan a scouting proposed, and who approved it. */
+  plan?: { id: string; hash?: string; approvedBy?: string };
   /** Display only: the runtime's remediation text, when a stop event carried one. */
   remediation?: string;
 }
@@ -355,16 +362,31 @@ export function applyEvent(s: FollowState, e: RunEvent): FollowState {
     s.lastAt = e.at;
   }
   {
+    // Shapes from real `lu run events --json` (test/real-runtime-json-3.ts):
+    //  run.running {kind}; scouting.started {areas}
+    //  check.started {recipe_id}; check.finished {result: {recipe_id, status, reason, started_at, finished_at}}
+    //  scouting.scout_finished {area, state: valid|invalid, reason, usage: {elapsed_seconds, cost_usd_micros}}
+    //  scouting.plan_proposed / scouting.settled {plan_id, plan_hash, approval: {approved_by}}
     const pl = obj(e.payload);
     const r = obj(pl.result);
+    if (e.kind === "run.running" && str(pl.kind)) s.kind = str(pl.kind);
+    if (e.kind === "scouting.started") s.kind ??= "scouting";
     const check = str(r.recipe_id ?? pl.recipe_id);
-    const status = str(r.status ?? pl.status);
-    if (check && status) {
-      const ms = Number(r.duration_ms ?? pl.duration_ms) || Date.parse(str(r.finished_at) ?? "") - Date.parse(str(r.started_at) ?? "") || undefined;
-      (s.checks ??= {})[check] = { status, reason: str(r.reason ?? pl.reason), ...(ms && ms > 0 ? { ms } : {}) };
+    if (check && e.kind === "check.started" && !s.checks?.[check]) (s.checks ??= {})[check] = { status: "running" };
+    if (check && e.kind === "check.finished" && str(r.status)) {
+      const span = Date.parse(str(r.finished_at) ?? "") - Date.parse(str(r.started_at) ?? "");
+      const ms = Number(r.duration_ms) || (Number.isFinite(span) && span > 0 ? span : undefined);
+      (s.checks ??= {})[check] = { status: str(r.status)!, reason: str(r.reason), ...(ms ? { ms } : {}) };
     }
     const area = str(pl.area);
-    if (area && /scout/.test(e.kind)) (s.scouts ??= {})[area] = { state: str(pl.state) ?? (/fail/.test(e.kind) ? "failed" : "succeeded"), reason: str(pl.reason) };
+    if (area && e.kind === "scouting.scout_finished") {
+      const u = obj(pl.usage);
+      (s.scouts ??= {})[area] = { state: str(pl.state) ?? "?", reason: str(pl.reason), ...(typeof u.elapsed_seconds === "number" ? { ms: u.elapsed_seconds * 1000 } : {}) };
+      if (typeof u.cost_usd_micros === "number") s.costUsd = (s.costUsd ?? 0) + u.cost_usd_micros / 1e6;
+    }
+    if (/^scouting\.(plan_proposed|settled)$/.test(e.kind) && str(pl.plan_id)) {
+      s.plan = { id: str(pl.plan_id)!, hash: str(pl.plan_hash), approvedBy: str(obj(pl.approval).approved_by) ?? s.plan?.approvedBy };
+    }
     const fix = str(pl.remediation ?? pl.next_step ?? pl.hint);
     if (fix) s.remediation = fix;
   }
@@ -383,6 +405,7 @@ export function applyEvent(s: FollowState, e: RunEvent): FollowState {
       };
     }
   }
+  if (k === "run.completed") for (const q of PHASES) if (s.phases[q] === "active") s.phases[q] = "done";
   if (/hands_off_stopped|run\.(failed|cancelled|canceled|stopped)/.test(k)) {
     const pl = obj(e.payload);
     s.stopped = str(pl.reason ?? pl.message ?? pl.stop_reason) ?? e.kind;
@@ -425,7 +448,18 @@ function noClient(deps: RuntimeToolDeps): Result | undefined {
 }
 
 type Update = ((u: { content: { type: "text"; text: string }[]; details: Record<string, unknown> }) => void) | undefined;
-export type DogfoodInput = { title: string; run?: string; output: string; labels?: string[] };
+export type DogfoodInput = { title: string; run?: string; output: string; labels?: string[]; owner?: Owner };
+
+/** The structured retry from a refusal's last "retry: {...}" line, for details.retry (the sentinel's isIntended()). */
+function retryOf(message: string): { retry?: { args: string[] } } {
+  const line = message.split("\n").find((l) => l.startsWith("retry: "));
+  try {
+    const j = line ? JSON.parse(line.slice(7)) : undefined;
+    return Array.isArray(j?.args) ? { retry: { args: j.args.map(String) } } : {};
+  } catch {
+    return {};
+  }
+}
 
 /** Run one allowlisted verb with the gates (what `lu_runtime {args}` does). */
 export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: AbortSignal | undefined, ctx: ExtensionContext): Promise<Result> {
@@ -443,22 +477,29 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
         return { ...r, details: { ...(r.details as Record<string, unknown>), aliased: alias.note } };
       }
       const rule = runtimeRule(args);
-      if (!rule) return text(usageProblem(args)!, { refused: "not-allowlisted" }, true);
-      if (rule.forbidden) return text(`Refused: \`lu ${verbWords(args).join(" ")}\` is never callable by the agent: ${rule.forbidden}`, { forbidden: rule.forbidden }, true);
+      if (!rule) {
+        const why = usageProblem(args)!;
+        return text(why, { refused: "usage", reason: "not-allowlisted", ...retryOf(why) }, true);
+      }
+      if (rule.forbidden) return text(`Refused: \`lu ${verbWords(args).join(" ")}\` is never callable by the agent: ${rule.forbidden}`, { refused: "forbidden", forbidden: rule.forbidden }, true);
       const wrongKind = runKindProblem(args);
       if (wrongKind) return text(wrongKind, { refused: "run-kind" }, true);
       const defaulted = await withDefaults(args, client, ctx.cwd, signal);
       if ("error" in defaulted) return text(defaulted.error, { refused: "defaults" }, true);
       args = defaulted.args;
       const misuse = usageProblem(args);
-      if (misuse) return text(misuse, { refused: "usage" }, true);
+      if (misuse) return text(misuse, { refused: "usage", ...retryOf(misuse) }, true);
       const { verb, rest } = parseRuntimeArgs(args);
       if (verb[0] === "scout" && args.includes("--follow")) {
         return text(
           `lu scout --follow is not run here: it blocks until the scouts finish, longer than one tool call should. Start it without --follow (lu_runtime {args:["scout","${rest[0] ?? "<ticket>"}"]}), then check it with lu_runtime {args:["scouting","<scouting-id>"]}.`,
-          { refused: "scout-follow" },
+          { refused: "usage", reason: "scout-follow", retry: { args: ["scout", ...rest.slice(0, 1)] } },
           true,
         );
+      }
+      if (!rule.readOnly && deps.gate) {
+        const g = await deps.gate(args, ctx);
+        if ("refuse" in g) return text(`Refused by the autonomy setting: ${g.reason}`, { refused: "autonomy", reason: g.reason }, true);
       }
       let delegated: { plan: string; note: string } | undefined;
       if (rule.human === "confirm") {
@@ -480,7 +521,7 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
         if (/already has four active runs/i.test(out)) {
           return text(
             `The runtime already has four active runs, so it refused another. Wait for one to settle (lu_runtime {args:["run","list"]}); the watcher queues the next start.\n${out}`,
-            details,
+            { ...details, queued: true },
             true,
           );
         }
@@ -593,6 +634,23 @@ export async function followRun(client: RuntimeClient, run: string, signal: Abor
 
 /** File a pain-point ticket (bug, dogfood) in the local store as the agent. */
 export async function fileDogfood(deps: RuntimeToolDeps, p: DogfoodInput, signal: AbortSignal | undefined, ctx: ExtensionContext): Promise<Result> {
+      const sentinel = deps.sentinel?.();
+      if (sentinel) {
+        // Routed to the owning repository, deduplicated by fingerprint and rate-capped (src/sentinel.ts).
+        const r = await sentinel.file({ title: p.title, output: p.output, run: p.run, source: "lu_runtime", ownerHint: p.owner, labels: p.labels });
+        const where = `${r.project ?? r.owner}${r.where === "local" ? ", local store" : ""}`;
+        const details = { id: r.ticket, sentinel: r, owner: r.owner, fingerprint: r.fingerprint };
+        switch (r.action) {
+          case "filed":
+            return text(`Filed dogfood ticket ${r.ticket ?? "?"}: ${p.title} (owner ${r.owner}, in ${where}).`, details);
+          case "occurrence":
+            return text(`Already filed as ${r.ticket ?? "?"} (same fingerprint ${r.fingerprint}); recorded another occurrence: ${p.title}.`, details);
+          case "deferred":
+            return text(`Not filed yet: the sentinel's hourly cap is reached, so "${p.title}" is recorded in the ledger (fingerprint ${r.fingerprint}). Carry on; it is filed later or by a person.`, details);
+          default:
+            return text(`Filing the dogfood ticket failed: ${r.error ?? "unknown error"} (owner ${r.owner}).`, details, true);
+        }
+      }
       const bin = (deps.localLu ?? (() => resolveLu()))();
       if (!bin) return text("lu was not found, so the dogfood ticket was not filed. Install lu or set LU_BIN.", {}, true);
       let agent: string;
@@ -654,6 +712,11 @@ export function registerRuntimeTools(pi: ExtensionAPI, deps: RuntimeToolDeps): v
           run: Type.Optional(Type.String()),
           output: Type.String({ description: "Exact output" }),
           labels: Type.Optional(Type.Array(Type.String())),
+          owner: Type.Optional(
+            Type.Union([Type.Literal("luuna"), Type.Literal("pi-luuna-extension"), Type.Literal("project"), Type.Literal("unknown")], {
+              description: "Who owns the problem when you know it; the sentinel classifies otherwise",
+            }),
+          ),
         }),
       ),
     }),
