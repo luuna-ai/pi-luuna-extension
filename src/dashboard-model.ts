@@ -67,6 +67,27 @@ export interface Snapshot {
   prompts: Loaded<PromptInfo[]>;
   /** The workflow switch and any problems found reading Luuna's settings files. */
   workflow: { enabled: boolean; command: string; diagnostics: string[] };
+  /** The Luuna runtime, when one is configured; undefined in local mode (no runtime client). */
+  runtime?: RuntimeSnapshot;
+}
+
+/** One run from `lu run list --json`, as the dashboard shows it. */
+export interface RuntimeRun {
+  id: string;
+  status: string;
+  phase?: string;
+  ticket?: string;
+  title?: string;
+  at?: string;
+  active: boolean;
+}
+
+export interface RuntimeSnapshot {
+  /** Why the runtime client cannot be used at all, or undefined. */
+  problem?: string;
+  health: Loaded<{ status: string; build: string }>;
+  /** This project's runs, newest first. */
+  runs: Loaded<RuntimeRun[]>;
 }
 
 export interface Data {
@@ -75,6 +96,8 @@ export interface Data {
   details: Record<string, string>;
   /** The last memory search. */
   search?: { query: string; matches: MemoryMatch[] };
+  /** `lu run show` plus the latest events, per run id. */
+  runDetails?: Record<string, string>;
 }
 
 /** How many ready tickets the dashboard lists; it asks lu for one more to know there are more. */
@@ -140,6 +163,96 @@ export function refusal(args: readonly string[]): string | undefined {
 }
 
 // ── Reading lu output ───────────────────────────────────────────────────────────────
+
+/**
+ * The runtime verbs the dashboard may run: read-only ones only. It never starts, approves,
+ * cancels or publishes anything; those go through the lu_runtime tool and its gates.
+ */
+export function runtimeRefusal(args: readonly string[]): string | undefined {
+  const [verb, sub] = args;
+  if (verb === "health" && args.every((a, i) => i === 0 || a === "--json")) return undefined;
+  if (verb === "run" && (sub === "list" || sub === "show" || sub === "events")) {
+    if (sub !== "list" && (!args[2] || looksLikeFlag(args[2]))) return `refused: run ${sub} needs a run id`;
+    return undefined;
+  }
+  return `refused: the dashboard runs only read-only runtime verbs (health, run list|show|events), not "${clean(args.join(" "))}"`;
+}
+
+const TERMINAL_RUN = /^(succeeded|success|failed|failure|error|errored|cancelled|canceled|completed|complete|done|published|aborted|abandoned|rejected|merged|closed|superseded)$/i;
+
+/** What RuntimeClient.run() returns. */
+export interface RuntimeRunResult {
+  ok?: boolean;
+  code: number;
+  json?: unknown;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+}
+
+const trimSep = (p: string) => p.replace(/[\\/]+$/, "");
+
+/** Runs from `lu run list --json` (an array or {runs: [...]}), for the project at `root`, newest first. */
+export function parseRuns(r: RuntimeRunResult, root: string): Loaded<RuntimeRun[]> {
+  const j: any = r.json ?? json(r.stdout);
+  const list: unknown = Array.isArray(j) ? j : Array.isArray(j?.runs) ? j.runs : Array.isArray(j?.items) ? j.items : undefined;
+  if (r.code !== 0 || !Array.isArray(list)) return { error: failure(r) };
+  const base = trimSep(root).split(/[\\/]/).filter(Boolean).pop();
+  const ours = (x: any): boolean => {
+    for (const key of ["project_root", "repo_root", "repository", "repo_path", "root", "project_path"]) {
+      const v = x?.[key];
+      if (typeof v === "string" && v) return trimSep(v) === trimSep(root);
+    }
+    for (const key of ["project", "project_name", "repo"]) {
+      const v = x?.[key];
+      if (typeof v === "string" && v) return v === root || trimSep(v).split(/[\\/]/).pop() === base;
+    }
+    return true; // no project field: the list is taken as already scoped to this project
+  };
+  const runs: RuntimeRun[] = [];
+  for (const x of list as any[]) {
+    const id = str(x?.id ?? x?.run_id);
+    if (!id || !ours(x)) continue;
+    const status = str(x.status ?? x.state) ?? "unknown";
+    runs.push({
+      id,
+      status,
+      phase: str(x.phase ?? x.stage),
+      ticket: str(x.ticket_id ?? x.ticket),
+      title: str(x.title ?? x.ticket_title),
+      at: str(x.created_at ?? x.started_at ?? x.updated_at ?? x.at),
+      active: typeof x.active === "boolean" ? x.active : !TERMINAL_RUN.test(status),
+    });
+  }
+  runs.sort((a, b) => (b.at ?? "").localeCompare(a.at ?? ""));
+  return { value: runs };
+}
+
+/** Health from RuntimeClient.health(): status and the build hash, or why it failed. */
+export function parseHealth(h: { status?: unknown; build_identity?: unknown; error?: unknown }): Loaded<{ status: string; build: string }> {
+  if (typeof h.error === "string") return { error: clean(h.error) };
+  return { value: { status: str(h.status) ?? "unknown", build: str(h.build_identity) ?? "unknown" } };
+}
+
+/** "ok · build abcd1234", or why the runtime cannot be used. */
+export function runtimeLabel(s: Snapshot): string {
+  const rt = s.runtime;
+  if (!rt) return "not used (local mode)";
+  if (rt.problem) return `unavailable: ${rt.problem}`;
+  if (rt.health.error) return `unavailable: ${rt.health.error}`;
+  const h = rt.health.value!;
+  return `${h.status} · build ${h.build.slice(0, 8)}`;
+}
+
+export function runsLabel(s: Snapshot): string {
+  const runs = s.runtime?.runs;
+  if (!runs) return "no runtime";
+  if (runs.error) return `unavailable: ${runs.error}`;
+  const all = runs.value ?? [];
+  return `${all.filter((r) => r.active).length} active · ${all.length} in this project`;
+}
+
+const runtimeUp = (s: Snapshot) => !!s.runtime && !s.runtime.problem && !s.runtime.health.error;
 
 function json(stdout: string): any {
   try {
@@ -288,10 +401,11 @@ export function statusText(s: Snapshot): string {
   const L = (name: string, value: string) => `${name.padEnd(15)}${value}`;
   const lines = [
     L("Repository", s.root),
-    L("lu", `${s.bin ?? "not available"} (local verbs, no runtime)`),
+    L("lu", `${s.bin ?? "not available"}${s.runtime ? "" : " (local verbs, no runtime)"}`),
     L("Agent", s.agent),
-    L("Ready tickets", readyLabel(s)),
   ];
+  if (s.runtime) lines.push(L("Runtime", runtimeLabel(s)), L("Runs", runsLabel(s)));
+  lines.push(L("Ready tickets", readyLabel(s)));
   const tickets = (s.ready.value ?? []).slice(0, READY_LIMIT);
   for (const t of tickets.slice(0, 5)) lines.push(`  ${t.id}  ${priority(t)}${t.title}`);
   if (tickets.length > 5) lines.push(`  … ${readyCount(s) === `${READY_LIMIT}+` ? `${READY_LIMIT - 5}+` : tickets.length - 5} more`);
@@ -309,6 +423,8 @@ export type Route =
   | { screen: "memory" }
   | { screen: "matches" }
   | { screen: "prompts" }
+  | { screen: "runs" }
+  | { screen: "run"; id: string }
   | { screen: "text"; title: string; text: string };
 
 export type Action =
@@ -317,6 +433,7 @@ export type Action =
   | { type: "close" }
   | { type: "refresh" }
   | { type: "open-ticket"; id: string }
+  | { type: "open-run"; id: string }
   | { type: "claim"; id: string }
   | { type: "workflow"; id: string }
   | { type: "close-ticket"; id: string }
@@ -341,7 +458,7 @@ const frame = (route: Route): Frame => ({ route, cursor: 0, scroll: 0 });
 export function startNav(arg = ""): Nav {
   const word = arg.trim().toLowerCase();
   const home = frame({ screen: "home" });
-  if (word === "tickets" || word === "memory" || word === "prompts") return [home, frame({ screen: word })];
+  if (word === "tickets" || word === "memory" || word === "prompts" || word === "runs") return [home, frame({ screen: word })];
   return [home];
 }
 
@@ -484,6 +601,9 @@ export function buildView(route: Route, data: Data, paint: Paint = PLAIN): View 
       rows.push(
         { label: "Memory", detail: "search, records for a file", action: push({ screen: "memory" }) },
         { label: "Prompts", detail: "insert one into the editor for review", action: push({ screen: "prompts" }) },
+      );
+      if (s.runtime) rows.push({ label: "Runs", detail: runtimeUp(s) ? runsLabel(s) : "runtime unavailable", action: push({ screen: "runs" }) });
+      rows.push(
         { label: "Refresh", detail: "read everything again", action: { type: "refresh" } },
       );
       const shortcuts: Shortcut[] = [{ key: "t", label: "tickets", action: push({ screen: "tickets" }) }];
@@ -491,20 +611,26 @@ export function buildView(route: Route, data: Data, paint: Paint = PLAIN): View 
       shortcuts.push(
         { key: "m", label: "memory", action: push({ screen: "memory" }) },
         { key: "p", label: "prompts", action: push({ screen: "prompts" }) },
+      );
+      if (s.runtime) shortcuts.push({ key: "u", label: "runs", action: push({ screen: "runs" }) });
+      shortcuts.push(
         { key: "r", label: "refresh", action: { type: "refresh" } },
       );
       const name = clean(s.root.split(/[\\/]/).filter(Boolean).pop() ?? s.root);
       const warn = (text: string, bad: unknown) => (bad ? paint.fg("warning", clean(text)) : clean(text));
       const body = [
         L("Repository", clean(s.root)),
-        L("lu", `${clean(s.bin ?? "not available")} ${paint.fg("dim", "· local verbs, no runtime")}`),
+        L("lu", `${clean(s.bin ?? "not available")} ${paint.fg("dim", s.runtime ? "· runtime mode" : "· local verbs, no runtime")}`),
         L("Agent", clean(s.agent)),
+      ];
+      if (s.runtime) body.push(L("Runtime", warn(runtimeLabel(s), !runtimeUp(s))), L("Runs", warn(runsLabel(s), s.runtime.runs.error)));
+      body.push(
         "",
         L("Ready tickets", warn(readyLabel(s), s.ready.error)),
         L("Intent queue", warn(queueLabel(s), s.queue.error)),
         L("Memory", warn(memoryLabel(s), s.memory.error)),
         L("Prompts", warn(promptsLabel(s), s.prompts.error)),
-      ];
+      );
       for (const d of s.workflow.diagnostics) body.push(L("Settings", paint.fg("warning", clean(d))));
       return {
         title: `Luuna · ${name}`,
@@ -631,6 +757,33 @@ export function buildView(route: Route, data: Data, paint: Paint = PLAIN): View 
         shortcuts: [],
       };
     }
+    case "runs": {
+      const refresh: Shortcut = { key: "r", label: "refresh", action: { type: "refresh" } };
+      const say = (text: string): View => ({ title: "Runs", body: [paint.fg("warning", clean(text))], rows: [], shortcuts: [refresh] });
+      if (!runtimeUp(s)) return say(`The runtime is ${runtimeLabel(s)}. Runs live in the runtime; local tickets still work.`);
+      if (s.runtime!.runs.error) return say(`Could not list runs: ${s.runtime!.runs.error}`);
+      const runs = s.runtime!.runs.value ?? [];
+      return {
+        title: `Runs · ${runsLabel(s)}`,
+        summary: clean(`Runtime ${runtimeLabel(s)} · ${runsLabel(s)}`),
+        body: runs.length
+          ? [paint.fg("dim", "Newest first. Read-only here: start, approve, cancel and publish through the agent's lu_runtime tool.")]
+          : ["No runs in this project yet."],
+        rows: runs.map((r) => ({
+          label: r.id,
+          detail: clean([r.active ? `active: ${r.status}` : r.status, r.phase, r.ticket, r.title, r.at].filter(Boolean).join(" · ")),
+          action: { type: "open-run", id: r.id } as Action,
+        })),
+        shortcuts: [refresh],
+      };
+    }
+    case "run":
+      return {
+        title: `Run ${clean(route.id)}`,
+        body: clean(data.runDetails?.[route.id] ?? "(not loaded)").replace(/\s+$/, "").split("\n"),
+        rows: [],
+        shortcuts: [{ key: "r", label: "refresh", action: { type: "refresh" } }],
+      };
     case "text":
       return { title: clean(route.title), body: clean(route.text).replace(/\s+$/, "").split("\n"), rows: [], shortcuts: [] };
   }

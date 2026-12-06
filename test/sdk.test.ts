@@ -5,6 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
 import { LU, scratchRepo } from "./helpers.ts";
@@ -18,6 +19,9 @@ test("a Pi session uses lu through the extension, with no runtime", { skip: !LU 
   process.env.LU_BIN = LU;
   process.env.HOME = home;
   process.env.PI_CODING_AGENT_DIR = `${home}/.pi-agent`;
+  // "with no runtime": pin local mode, so a runtime running on this machine is not used.
+  mkdirSync(`${home}/.pi-agent`, { recursive: true });
+  writeFileSync(`${home}/.pi-agent/luuna.json`, JSON.stringify({ mode: "local" }));
   const faux = createFauxCore({ provider: "luuna-faux" });
   try {
     faux.setResponses([

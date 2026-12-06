@@ -36,6 +36,20 @@
  * Example <agent-dir>/luuna.json or .pi/luuna.json:
  *   { "workflow": { "enabled": true, "deliver": "insert", "checks": ["npm test"] } }
  *
+ *   mode              "auto" | "runtime" | "local"  default "auto"
+ *       "auto" uses the Luuna runtime when `lu health` answers ok, local verbs otherwise.
+ *       "runtime" asks for the runtime (local when it does not answer); "local" never uses it.
+ *   autonomy          "full" | "supervised"          default "full"
+ *       "full": the agent drives the runtime without asking (approve-policy, else adjust and
+ *       re-scout, else approve by delegation as `approver`). A project file may choose
+ *       "supervised" but cannot turn a global "supervised" back to "full".
+ *   approver          string                         no default; global file only
+ *       The owner's name, used as --approved-by for delegated approvals.
+ *   watch.intervalMs  number (2000..600000)          default 15000
+ *   watch.wakeAgent   boolean                        default true in full (autonomy "full"); false in supervised
+ *       The runtime-mode watcher's poll interval, and whether a settled run sends the agent a
+ *       follow-up message.
+ *
  * Problems never throw and never disable anything on their own: a file that is not valid JSON or
  * not an object is skipped as a whole, a key with a wrong value or an unknown key is skipped by
  * itself, and each gives one diagnostic naming the file and what to change. Skipped values fall
@@ -62,15 +76,37 @@ export interface LuunaSettings {
      */
     checks?: string[];
   };
+  /** "auto" (runtime when `lu health` is ok), "runtime" or "local". Default "auto". Optional for hand-built settings. */
+  mode?: "auto" | "runtime" | "local";
+  /** The runtime-mode background watcher. Optional for hand-built settings. */
+  /**
+   * "full" (default): the agent drives the runtime without stopping to ask the person; plans the
+   * policy refuses are approved by delegation as `approver`. "supervised": a person approves.
+   */
+  autonomy?: "full" | "supervised";
+  /** The owner's name, used as --approved-by for delegated approvals. Global file only. */
+  approver?: string;
+  watch?: {
+    /** Poll interval in ms, 2000 to 600000. Default 15000. */
+    intervalMs: number;
+    /** Send the agent a follow-up message when a run settles. Default true in full, false in supervised. */
+    wakeAgent: boolean;
+  };
 }
 
-export const DEFAULT_SETTINGS: LuunaSettings = { workflow: { enabled: true, deliver: "send", checks: [] } };
+export const DEFAULT_SETTINGS: LuunaSettings = {
+  workflow: { enabled: true, deliver: "send", checks: [] },
+  mode: "auto",
+  autonomy: "full",
+  // true because autonomy defaults to "full"; "supervised" turns it off unless a file sets it.
+  watch: { intervalMs: 15000, wakeAgent: true },
+};
 
 /** The file name used in both the agent directory and the project's .pi folder. */
 export const SETTINGS_FILE = "luuna.json";
 
 /** The settable keys, as dotted paths. */
-export type SettingKey = "workflow.enabled" | "workflow.deliver" | "workflow.checks";
+export type SettingKey = "workflow.enabled" | "workflow.deliver" | "workflow.checks" | "mode" | "watch.intervalMs" | "watch.wakeAgent" | "autonomy" | "approver";
 
 export interface SettingsResult {
   settings: LuunaSettings;
@@ -121,6 +157,9 @@ export function loadSettings(ctx: ExtensionContext): SettingsResult {
   else if (readText(files.project).text !== undefined) {
     result.diagnostics.push(`${files.project}: ignored because Pi does not trust this project; trust it (/trust) to use it.`);
   }
+  if (result.settings.autonomy === "supervised" && !result.origin?.["watch.wakeAgent"] && result.settings.watch) {
+    result.settings.watch.wakeAgent = false;
+  }
   return result;
 }
 
@@ -140,7 +179,31 @@ function apply(result: SettingsResult, path: string, scope: "global" | "project"
   }
   result.sources.push(path);
   for (const key of Object.keys(data)) {
-    if (key !== "workflow") result.diagnostics.push(`${path}: unknown key "${key}" ignored (known: "workflow").`);
+    if (!["workflow", "mode", "watch", "autonomy", "approver"].includes(key)) {
+      result.diagnostics.push(`${path}: unknown key "${key}" ignored (known: "workflow", "mode", "watch", "autonomy", "approver").`);
+    }
+  }
+  if ("mode" in data) {
+    const v = data.mode;
+    if (v === "auto" || v === "runtime" || v === "local") set(result, "mode", path, () => (result.settings.mode = v));
+    else bad(result, path, "mode", '"auto", "runtime" or "local"', v, result.settings.mode);
+  }
+  if ("watch" in data) applyWatch(result, path, data.watch);
+  if ("autonomy" in data) {
+    const v = data.autonomy;
+    if (v !== "full" && v !== "supervised") bad(result, path, "autonomy", '"full" or "supervised"', v, result.settings.autonomy);
+    else if (scope === "project" && v === "full" && result.origin?.autonomy) {
+      // The person chose supervision in their own file; a repository may not take it away.
+      result.diagnostics.push(`${path}: autonomy "full" ignored: ${result.origin.autonomy} sets "supervised", and a project file cannot remove supervision.`);
+    } else set(result, "autonomy", path, () => (result.settings.autonomy = v));
+  }
+  if ("approver" in data) {
+    const v = data.approver;
+    if (scope === "project") {
+      result.diagnostics.push(`${path}: approver ignored: only the owner's global file (<agent-dir>/luuna.json) may name the approver.`);
+    } else if (typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9 ._@-]{0,79}$/.test(v.trim()) && !/^agent:/i.test(v.trim())) {
+      set(result, "approver", path, () => (result.settings.approver = v.trim()));
+    } else bad(result, path, "approver", "a person's name (not agent:<name>)", v, result.settings.approver);
   }
   if (!("workflow" in data)) return;
   const workflow = data.workflow;
@@ -171,6 +234,21 @@ function apply(result: SettingsResult, path: string, scope: "global" | "project"
       default:
         result.diagnostics.push(`${path}: unknown key "workflow.${key}" ignored (known: enabled, deliver, checks).`);
     }
+  }
+}
+
+function applyWatch(result: SettingsResult, path: string, watch: unknown): void {
+  if (!isObject(watch)) return void result.diagnostics.push(`${path}: "watch" must be an object; ignoring it.`);
+  const w = (result.settings.watch ??= { intervalMs: 15000, wakeAgent: false });
+  for (const [key, value] of Object.entries(watch)) {
+    if (key === "intervalMs") {
+      if (typeof value === "number" && Number.isInteger(value) && value >= 2000 && value <= 600000) {
+        set(result, "watch.intervalMs", path, () => (w.intervalMs = value));
+      } else bad(result, path, "watch.intervalMs", "a whole number of milliseconds from 2000 to 600000", value, w.intervalMs);
+    } else if (key === "wakeAgent") {
+      if (typeof value === "boolean") set(result, "watch.wakeAgent", path, () => (w.wakeAgent = value));
+      else bad(result, path, "watch.wakeAgent", "true or false", value, w.wakeAgent);
+    } else result.diagnostics.push(`${path}: unknown key "watch.${key}" ignored (known: intervalMs, wakeAgent).`);
   }
 }
 

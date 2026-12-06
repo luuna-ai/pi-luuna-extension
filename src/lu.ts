@@ -31,6 +31,8 @@ export interface RunOptions {
   timeoutMs?: number;
   /** Intent identity for agent verbs, e.g. "agent:pi". */
   agent?: string;
+  /** Replace the scrubbed environment entirely (runtime mode). Local mode never sets this. */
+  env?: NodeJS.ProcessEnv;
 }
 
 function expandHome(path: string): string {
@@ -100,7 +102,7 @@ export function runLu(bin: string, args: readonly string[], opts: RunOptions): P
   return new Promise((resolve) => {
     const child = spawn(bin, [...args], {
       cwd: opts.cwd,
-      env: scrubbedEnv(opts.agent),
+      env: opts.env ?? scrubbedEnv(opts.agent),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });

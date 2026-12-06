@@ -13,7 +13,12 @@
  * the editor for review instead of sending it. Store text is cleaned of escape sequences and control
  * characters before it is shown. Screens, keys and rendering live in dashboard-model.ts.
  *
- * Keep the exported name: extensions/luuna/index.ts calls registerDashboard(pi, host).
+ * With a runtime client (runtime mode), home also shows the runtime's health, build hash and active
+ * runs, and `u` opens this project's runs; enter on a run shows `lu run show` and its latest events.
+ * Only the read-only runtime verbs in runtimeRefusal (src/dashboard-model.ts) are run. Without a
+ * runtime client the dashboard is exactly the local one.
+ *
+ * Keep the exported name: extensions/luuna/index.ts calls registerDashboard(pi, host, runtime?).
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateHead } from "@earendil-works/pi-coding-agent";
@@ -38,7 +43,9 @@ import {
   type PanelResult,
   parseMemorySearch,
   parseMemoryStatus,
+  parseHealth,
   parsePrompts,
+  parseRuns,
   parseQueue,
   parseReady,
   PLAIN,
@@ -48,6 +55,9 @@ import {
   refusal,
   type Row,
   type RunResult,
+  runtimeRefusal,
+  type RuntimeRunResult,
+  type RuntimeSnapshot,
   type Snapshot,
   startNav,
   statusText,
@@ -59,6 +69,19 @@ import {
 export const DIALOG_TIMEOUT_MS = 120_000;
 /** How long one lu call may take. */
 export const LU_TIMEOUT_MS = 30_000;
+
+/** How many of a run's latest events the run screen shows. */
+export const RUN_EVENTS_SHOWN = 20;
+
+/**
+ * What the dashboard needs from the runtime client (src/runtime-client.ts RuntimeClient satisfies
+ * it). Kept structural so the dashboard and its tests do not depend on how the client finds lu.
+ */
+export interface DashboardRuntime {
+  readonly problem: string | undefined;
+  health(signal?: AbortSignal): Promise<{ status: string; build_identity: string } | { error: string }>;
+  run(args: string[], opts?: { signal?: AbortSignal; timeoutMs?: number }): Promise<RuntimeRunResult>;
+}
 
 /** What the dashboard needs from Luuna's settings (loadSettings returns more). */
 export interface DashboardSettings {
@@ -75,12 +98,15 @@ export interface DashboardDeps {
   hasStore?: (root: string, store: Store) => boolean;
   /** Where messages go without a UI (print and JSON modes). Default: stderr. */
   write?: (text: string) => void;
+  /** The runtime client in runtime mode; undefined (or absent) keeps the dashboard local-only. */
+  runtime?: (ctx: ExtensionContext) => DashboardRuntime | undefined;
 }
 
 const ARGUMENTS = [
   { value: "tickets", label: "tickets", description: "Open on the ready tickets" },
   { value: "memory", label: "memory", description: "Open on project memory (Atlas)" },
   { value: "prompts", label: "prompts", description: "Open on Beacon prompts" },
+  { value: "runs", label: "runs", description: "Open on this project's runtime runs (runtime mode)" },
   { value: "status", label: "status", description: "Show the status once, without the dashboard" },
 ];
 
@@ -90,11 +116,12 @@ export function display(text: string): string {
   return out.content + (out.truncated ? "\n[cut here; open /luuna in interactive Pi or use the lu_* tools for the rest]" : "");
 }
 
-export function registerDashboard(pi: ExtensionAPI, host: LuunaHost): void {
+export function registerDashboard(pi: ExtensionAPI, host: LuunaHost, runtime?: (ctx: ExtensionContext) => DashboardRuntime | undefined): void {
   pi.registerCommand("luuna", {
-    description: "Luuna dashboard: status, ready tickets, intent queue, memory and prompts",
-    getArgumentCompletions: (prefix) => ARGUMENTS.filter((a) => a.value.startsWith(prefix.trim().toLowerCase())),
-    handler: async (args, ctx) => openDashboard({ pi, host }, ctx, args),
+    description: "Luuna dashboard: status, ready tickets, intent queue, memory, prompts and runtime runs",
+    getArgumentCompletions: (prefix) =>
+      ARGUMENTS.filter((a) => (runtime || a.value !== "runs") && a.value.startsWith(prefix.trim().toLowerCase())),
+    handler: async (args, ctx) => openDashboard({ pi, host, runtime }, ctx, args),
   });
 }
 
@@ -146,6 +173,35 @@ export class DashboardSession {
     return this.deps.host.run(this.ctx, args, { timeoutMs: LU_TIMEOUT_MS });
   }
 
+  /** Runs one read-only runtime call, refusing anything else. */
+  async rt(client: DashboardRuntime, args: string[]): Promise<RuntimeRunResult> {
+    const why = runtimeRefusal(args);
+    if (why) return { ok: false, code: 126, stdout: "", stderr: why };
+    try {
+      return await client.run(args, { timeoutMs: LU_TIMEOUT_MS });
+    } catch (error) {
+      return { ok: false, code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  private client(): DashboardRuntime | undefined {
+    try {
+      return this.deps.runtime?.(this.ctx);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The runtime's health and this project's runs; undefined in local mode. */
+  private async runtimeSnapshot(root: string): Promise<RuntimeSnapshot | undefined> {
+    const client = this.client();
+    if (!client) return undefined;
+    if (client.problem) return { problem: clean(client.problem), health: { error: clean(client.problem) }, runs: { error: "no runtime" } };
+    const health = parseHealth(await client.health().catch((e: unknown) => ({ error: e instanceof Error ? e.message : String(e) })));
+    if (health.error) return { health, runs: { error: "the runtime did not answer" } };
+    return { health, runs: parseRuns(await this.rt(client, ["run", "list", "--json"]), root) };
+  }
+
   /** Luuna's settings as they are now (read again each time, like /luuna-workflow does). */
   private settings(): { enabled: boolean; diagnostics: string[] } {
     try {
@@ -161,11 +217,12 @@ export class DashboardSession {
     const root = await host.root(this.ctx);
     const has = this.deps.hasStore ?? hasStore;
     const stores = { tickets: has(root, "tickets"), memory: has(root, "memory"), prompts: has(root, "prompts"), intent: has(root, "intent") };
-    const [ready, queue, memory, prompts] = await Promise.all([
+    const [ready, queue, memory, prompts, runtime] = await Promise.all([
       stores.tickets ? this.lu(["tickets", "ready", "--respect-schedule", "--limit", String(READY_LIMIT + 1), "--json"]).then(parseReady) : {},
       stores.intent ? this.lu(["intent", "queue", "--json"]).then(parseQueue) : {},
       stores.memory ? this.lu(["memory", "status", "--json"]).then(parseMemoryStatus) : {},
       stores.prompts ? this.lu(["prompts", "query", "--json"]).then(parsePrompts) : {},
+      this.runtimeSnapshot(root),
     ]);
     const settings = this.settings();
     return {
@@ -178,15 +235,37 @@ export class DashboardSession {
       memory,
       prompts,
       workflow: { enabled: settings.enabled, command: WORKFLOW_COMMAND, diagnostics: settings.diagnostics },
+      ...(runtime ? { runtime } : {}),
     };
   }
 
   /** Reads everything again; keeps the screens and reloads the shown ticket's details. */
   async load(): Promise<void> {
     const snap = await this.snapshot();
-    this.data = { snap, details: this.data?.details ?? {}, search: this.data?.search };
+    this.data = { snap, details: this.data?.details ?? {}, search: this.data?.search, runDetails: this.data?.runDetails ?? {} };
     const top = current(this.nav).route;
     if (top.screen === "ticket") await this.loadDetails(top.id);
+    if (top.screen === "run") await this.loadRun(top.id);
+  }
+
+  /** `lu run show <id>` and the run's latest events, as one text. */
+  private async loadRun(id: string): Promise<void> {
+    const client = this.client();
+    const details = (this.data.runDetails ??= {});
+    if (!client || client.problem) {
+      details[id] = `The runtime is not available${client?.problem ? `: ${clean(client.problem)}` : ""}.`;
+      return;
+    }
+    const [show, events] = await Promise.all([this.rt(client, ["run", "show", id]), this.rt(client, ["run", "events", id])]);
+    const showText = show.code === 0 ? show.stdout.trim() || "(no output)" : `Could not show ${clean(id)}: ${failure(show)}`;
+    let eventsText: string;
+    if (events.code !== 0) eventsText = `Could not read events: ${failure(events)}`;
+    else {
+      const lines = events.stdout.trimEnd().split("\n").filter((l) => l.trim());
+      const cut = lines.length - RUN_EVENTS_SHOWN;
+      eventsText = (cut > 0 ? [`… ${cut} earlier events (lu run events ${id})`] : []).concat(lines.slice(-RUN_EVENTS_SHOWN)).join("\n") || "(no events)";
+    }
+    details[id] = clean(`${showText}\n\nLatest events\n${eventsText}`);
   }
 
   private async loadDetails(id: string): Promise<void> {
@@ -235,6 +314,12 @@ export class DashboardSession {
         if (this.flagLike(effect.id)) return true;
         await this.loadDetails(effect.id);
         this.nav = navigate(this.nav, { type: "push", route: { screen: "ticket", id: effect.id } }).nav;
+        return true;
+
+      case "open-run":
+        if (this.flagLike(effect.id)) return true;
+        await this.loadRun(effect.id);
+        this.nav = navigate(this.nav, { type: "push", route: { screen: "run", id: effect.id } }).nav;
         return true;
 
       case "claim": {
