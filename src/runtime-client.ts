@@ -59,7 +59,7 @@ const TOP: Record<string, RuntimeVerbRule> = {
 /** Group verbs: group -> verb -> rule. A group missing a verb here is not allowlisted. */
 const GROUPS: Record<string, Record<string, RuntimeVerbRule>> = {
   tickets: {
-    list: R, show: R, source: R,
+    list: R, show: R, source: R, search: R,
     adopt: W, create: W, reconcile: W, "reconcile-all": W,
     "close-ticket": HUMAN, "reopen-ticket": HUMAN, edit: HUMAN,
   },

@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.0] - 2026-12-06
+
+- Sentinel: real defects (tool errors, failed or stopped runs, refusals that repeat) become routed,
+  deduplicated, rate-capped tickets in the repository that owns them: the Luuna runtime, this
+  extension, or the current project, labelled `dogfood` plus the area. Intended refusals and runs
+  waiting on you are never ticketed.
+- Coach (`coach.enabled`): after a session, a second model call reviews a redacted digest. Notes on
+  how you work stay private in `<agent-dir>/luuna/coach/`; development-cycle gaps become tickets.
+  `/luuna-coach` shows the latest digest.
+- Autonomy mirror of Luuna's `luuna-autonomy/1` (ADR 0106/0107), using the runtime's field names
+  until its route lands: `level` (off, ask, propose, run), `max_concurrent`,
+  `max_cycles_per_ticket`, `daily_spend_cap`, `quiet_hours`, and more. It pauses itself after 3
+  failed cycles. Owner-only `/luuna-pause [--cancel-running]`, `/luuna-resume` and `/luuna-today`.
+  The runtime's setting wins once `lu autonomy` exists.
+- `/luuna-orchestrator` loads the `luuna-orchestrator` skill from Luuna's prompt store, plus this
+  repository's orchestrator memory.
+- Readable output: omp-style framed cards for runs, baselines, scoutings, plans and checks, with
+  short ids, ticket titles, a phase bar, one row per failed check and a one-line fix. The run
+  widget and footer are redesigned. All of it is checked against real runtime events.
+
 ## [0.4.0] - 2026-12-06
 
 - Runtime mode: when the Luuna runtime answers `lu health`, the agent drives work through it (adopt,

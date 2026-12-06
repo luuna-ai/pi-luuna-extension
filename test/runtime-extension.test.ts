@@ -4,7 +4,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLuuna } from "../extensions/luuna/index.ts";
@@ -106,12 +106,12 @@ test("runtime mode: footer, context, bash guard and host.run", { skip: !LU && "l
       const probes = fake.envs().filter((e) => e.args[0] === "health");
       assert.ok(probes.length > 0);
       for (const e of probes) assert.equal(e.noAutoStart, "1");
-      await until(() => /1 executing /.test(f.status.get("luuna") ?? ""));
+      await until(() => /◐ 1 /.test(f.status.get("luuna") ?? ""));
       await host.refresh(ctx);
-      await until(() => /1 executing /.test(f.status.get("luuna") ?? ""));
-      assert.match(f.status.get("luuna") ?? "", /^luuna · .+ · runtime feedface · 1 executing · /);
+      await until(() => /◐ 1 /.test(f.status.get("luuna") ?? ""));
+      assert.match(f.status.get("luuna") ?? "", /^luuna ◆ runtime feedface · ◐ 1 · ◌ 0 · /);
       const shown = [...f.status.values()].filter(Boolean).join(" ");
-      assert.equal(shown.match(/executing/g)?.length, 1, `the run counts appear once in the footer: ${shown}`);
+      assert.equal(shown.match(/◐/g)?.length, 1, `the run counts appear once in the footer: ${shown}`);
 
       const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
       await f.emit("before_agent_start", event, ctx);
@@ -226,6 +226,58 @@ test("mode runtime with the runtime down: lu_runtime answers with the next step"
       assert.equal(r.isError, true);
       assert.match(r.content[0].text, /just lu-start/);
       for (const e of fake.envs()) assert.equal(e.noAutoStart, "1");
+    } finally {
+      await f.emit("session_shutdown", {}, ctx);
+    }
+  });
+});
+
+test("autonomy: the level gates lu_runtime, /luuna-pause and /luuna-today work, the change log is written", { skip: !LU && "lu not found" }, async () => {
+  const { repo, home } = scratchRepo();
+  const agentDir = mkdtempSync(join(tmpdir(), "rt-ext-agent-"));
+  writeFileSync(join(agentDir, "luuna.json"), JSON.stringify({ autonomy: { level: "ask", dailySpendCap: 5 } }));
+  const fake = fakeRuntimeLu();
+  fake.set({ runs: FAKE_RUNS.map((r: any) => ({ ...r, project_id: "repo" })) });
+  await withEnv({ LU_BIN: LU, HOME: home, PI_CODING_AGENT_DIR: agentDir }, async () => {
+    const f = fakePi();
+    const commands = new Map<string, any>();
+    const pi = new Proxy(f.pi, { get: (t: any, k) => (k === "registerCommand" ? (n: string, o: any) => commands.set(n, o) : t[k]) });
+    const host = createLuuna(pi, { runtimeBin: fake.bin });
+    const notes: string[] = [];
+    const ctx = { ...f.ctx(repo), ui: lenient({ setStatus: () => {}, notify: (t: string) => notes.push(t) }) };
+    await f.emit("session_start", { reason: "startup" }, ctx);
+    try {
+      assert.equal(host.mode!(), "runtime");
+      for (const c of ["luuna-pause", "luuna-resume", "luuna-today", "luuna-orchestrator"]) assert.ok(commands.has(c), c);
+      const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
+      await f.emit("before_agent_start", event, ctx);
+      assert.match(event.systemPromptOptions.sections.luuna ?? "", /Runtime mode \(autonomy supervised\)[\s\S]*Autonomy level ask/);
+      assert.equal(event.systemPromptOptions.sections["luuna-orchestrator"], undefined, "no runtime.json repository: no orchestrator section");
+
+      const tool = f.tools.get("lu_runtime");
+      const refused = await tool.execute("id", { args: ["scout", "ticket-1"] }, undefined, undefined, ctx);
+      assert.equal(refused.isError, true);
+      assert.match(refused.content[0].text, /"ask"/);
+      assert.ok(!fake.calls().some((c: string[]) => c[0] === "scout"), "the gate refuses before lu runs");
+      const read = await tool.execute("id", { args: ["run", "list"] }, undefined, undefined, ctx);
+      assert.notEqual(read.isError, true);
+
+      // The pause is the owner's: the model cannot reach `lu autonomy` through bash, host.run or lu_runtime.
+      const viaBash = await f.emit("tool_call", bash("lu autonomy pause --cancel-running"), ctx);
+      assert.equal(viaBash?.block, true);
+      assert.match(viaBash.reason, /owner/);
+      assert.equal((await host.run(ctx, ["autonomy", "pause"])).code, 126);
+      const viaTool = await tool.execute("id", { args: ["autonomy", "pause"] }, undefined, undefined, ctx);
+      assert.equal(viaTool.isError, true);
+
+      await commands.get("luuna-pause").handler("", ctx);
+      assert.match(notes.join("\n"), /paused/i);
+      await commands.get("luuna-today").handler("", ctx);
+      assert.match(notes.at(-1)!, /luuna today[\s\S]*today in this project · \$5\.00 daily cap[\s\S]*── Autonomy[\s\S]*paused: [\s\S]*->/);
+      await commands.get("luuna-resume").handler("", ctx);
+      assert.match(notes.at(-1)!, /resumed/i);
+      const log = readFileSync(join(agentDir, "luuna", "autonomy-log.jsonl"), "utf8");
+      assert.match(log, /"field":"level".*"to":"ask"/);
     } finally {
       await f.emit("session_shutdown", {}, ctx);
     }

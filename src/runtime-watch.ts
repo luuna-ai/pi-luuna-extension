@@ -12,10 +12,11 @@
  * run instead of letting the runtime refuse it.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { ICON, Lines, type Th, bullets, clip, columns, money, plainTheme, relTime, stateLook, waitingFor } from "./render.ts";
 import type { RuntimeClient } from "./runtime-client.ts";
 import type { LuunaHost } from "./host.ts";
 import { loadSettings } from "./settings.ts";
+import { mayHavePr, openPublication, publicationOf } from "./publication.ts";
 import { isActiveState, isExecutingState, isWaitingState, shortId } from "./run-states.ts";
 
 export { isActiveState, isExecutingState, isWaitingState, shortId };
@@ -42,6 +43,8 @@ export interface WatchedRun {
   ticket?: string;
   plan?: string;
   cost?: number;
+  /** The open PR of a run the runtime still lists as reviewed (src/publication.ts). */
+  prUrl?: string;
 }
 
 export interface RunResultCard {
@@ -51,6 +54,8 @@ export interface RunResultCard {
   outcome: "success" | "failure" | "cancelled";
   prUrl?: string;
   stopReason?: string;
+  /** The ticket's title, when the watcher knew it. */
+  title?: string;
   /** "approved by delegation (agent:<name> for <approver>)" when this session approved the run's plan by delegation. */
   delegation?: string;
   at: number;
@@ -67,6 +72,20 @@ export interface RunWatcherDeps {
    * own, so the counts are never shown twice ("· 0 executing · 0 ready 0 executing ·").
    */
   onChange?: (ctx: ExtensionContext) => void;
+  /**
+   * Runtime events the watcher infers from `lu run list` (it does not stream events): run.state_changed,
+   * run.needs_human (payload.labels ["needs-human"]), run.completed, run.cancelled, run.failed and
+   * workflow.hands_off_stopped (payload.reason). index.ts forwards them to the sentinel.
+   */
+  onEvent?: (ev: RuntimeWatchEvent) => void;
+  /** Where notifications go: autonomy's notify (quiet hours queue them for /luuna-today); default ctx.ui.notify. */
+  notify?: (ctx: ExtensionContext, text: string, level: "info" | "warning" | "error") => void;
+}
+
+export interface RuntimeWatchEvent {
+  runId: string;
+  kind: string;
+  payload: { state: string; kind: string; ticket?: string; from?: string; reason?: string; labels?: string[] };
 }
 
 export interface RunWatcher {
@@ -133,21 +152,35 @@ export function parseRuns(json: unknown): WatchedRun[] {
 }
 
 
-function age(createdAt: string | undefined, now: number): string {
-  const t = createdAt ? Date.parse(createdAt) : NaN;
-  if (!Number.isFinite(t)) return "?";
-  const s = Math.max(0, Math.round((now - t) / 1000));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m`;
-  return `${Math.floor(s / 3600)}h${Math.floor((s % 3600) / 60)}m`;
+/** Ticket id -> title, filled by the watcher (`lu tickets show <id> --json`). */
+export type Titles = ReadonlyMap<string, string>;
+
+/** The ticket's title when known, else its short id. */
+export function ticketLabel(ticket: string | undefined, titles?: Titles, max = 48): string {
+  if (!ticket) return "";
+  const title = titles?.get(ticket);
+  return title ? clip(title, max) : `ticket ${shortId(ticket)}`;
 }
 
-/** One widget / list line: short id, kind, ticket, state, age, cost. */
-export function runLine(now: number) {
-  return (r: WatchedRun) =>
-    [shortId(r.id), r.kind, r.ticket ?? "-", r.state, age(r.createdAt, now), r.cost !== undefined ? `$${r.cost.toFixed(2)}` : ""]
-      .filter(Boolean)
-      .join("  ");
+/** One run as cells: icon, short id, kind, ticket title, state (or what it waits for), age, cost. */
+export function runCells(r: WatchedRun, now: number, th: Th = plainTheme, titles?: Titles, titleMax = 48): string[] {
+  const look = stateLook(r.state);
+  const waiting = isWaitingState(r.state);
+  const fade = (c: string, x: string) => th.fg(waiting ? "dim" : c, x);
+  return [
+    th.fg(look.color, look.icon),
+    fade("text", shortId(r.id)),
+    fade("muted", r.kind),
+    fade("text", ticketLabel(r.ticket, titles, titleMax) || "-"),
+    th.fg(waiting ? "muted" : look.color, waiting ? waitingFor(r.state) : look.label),
+    th.fg("dim", relTime(r.createdAt, now)),
+    th.fg("dim", money(r.cost)),
+  ];
+}
+
+/** One plain line (the RPC widget, tests): "◐  7ab93004  workflow  Fix the bug  validating  3m". */
+export function runLine(now: number, titles?: Titles) {
+  return (r: WatchedRun) => runCells(r, now, plainTheme, titles).filter(Boolean).join("  ");
 }
 
 /** Executing runs first, then waiting ones, then finished; newest first within each group. */
@@ -165,25 +198,54 @@ export function statusText(runs: WatchedRun[]): string | undefined {
   return `${exec.length} executing${states ? ` (${states})` : ""} · ${waiting.length} waiting`;
 }
 
-/** Widget lines: executing runs, then the waiting runs under their own heading. */
-export function widgetLines(runs: WatchedRun[], now: number): string[] | undefined {
+/** The counts header: "◆ luuna · ◐ 1 executing · ◌ 2 waiting". */
+export function countsLine(runs: WatchedRun[], th: Th = plainTheme): string {
+  const exec = runs.filter((r) => isExecutingState(r.state)).length;
+  const waiting = runs.filter((r) => isWaitingState(r.state)).length;
+  const parts = [
+    exec ? th.fg("accent", `${ICON.executing} ${exec} executing`) : "",
+    waiting ? th.fg("muted", `${ICON.waiting} ${waiting} waiting`) : "",
+  ].filter(Boolean);
+  return `${th.fg("accent", ICON.brand)} ${th.bold("luuna")} ${th.fg("dim", ICON.dot)} ${parts.join(th.fg("dim", ` ${ICON.dot} `))}`;
+}
+
+/** Widget lines: a counts header, then executing runs, then waiting ones (dimmed), at most `max` rows. */
+export function widgetLines(runs: WatchedRun[], now: number, th: Th = plainTheme, titles?: Titles, max = 5, width = Infinity): string[] | undefined {
   const exec = byExecuting(runs.filter((r) => isExecutingState(r.state)));
   const waiting = byExecuting(runs.filter((r) => isWaitingState(r.state)));
-  if (!exec.length && !waiting.length) return undefined;
-  const lines = exec.map(runLine(now));
-  if (waiting.length) {
-    lines.push(`waiting (${waiting.length}):`, ...waiting.slice(0, 5).map((r) => `  ${runLine(now)(r)}`));
-    if (waiting.length > 5) lines.push(`  ... ${waiting.length - 5} more; /luuna-runs`);
+  const all = [...exec, ...waiting];
+  if (!all.length) return undefined;
+  const shown = all.slice(0, max);
+  // The title column is the flexible one: measure the row without it, and give the title what is left,
+  // so the state ("plan ready, needs approval") always shows and only the title is cut.
+  // Too narrow even then: drop the kind column before the state would be cut.
+  let titleMax = 48;
+  let dropKind = false;
+  const rowCells = (r: WatchedRun, t: Th, max: number) => {
+    const c = runCells(r, now, t, titles, max);
+    return dropKind ? [c[0]!, c[1]!, ...c.slice(3)] : c;
+  };
+  if (Number.isFinite(width)) {
+    const fit = () => width - 2 - (Math.max(...columns(shown.map((r) => rowCells(r, plainTheme, 1))).map((l) => l.length)) - 1);
+    if (fit() < 10) dropKind = true;
+    titleMax = Math.max(6, Math.min(48, fit()));
   }
+  const lines = [countsLine(all, th), ...columns(shown.map((r) => rowCells(r, th, titleMax))).map((l) => `  ${l}`)];
+  if (all.length > max) lines.push(th.fg("dim", `  +${all.length - max} more · /luuna-runs`));
   return lines;
 }
 
-export function cardLines(card: RunResultCard): string[] {
-  const lines = [`[luuna run] ${shortId(card.id)} ${card.kind} → ${card.state}`];
-  if (card.prUrl) lines.push(`PR: ${card.prUrl}`);
-  if (card.stopReason) lines.push(`Stop reason: ${card.stopReason}`);
-  if (card.delegation) lines.push(`Plan ${card.delegation}`);
-  lines.push(`Audit: lu run audit ${card.id}`);
+/** The result card (plain): "✓ run 7ab93004 · workflow · published", the ticket, the PR, the reason, the audit. */
+export function cardLines(card: RunResultCard, th: Th = plainTheme): string[] {
+  const look = stateLook(card.outcome === "success" ? card.state : card.outcome === "cancelled" ? "cancelled" : "failed");
+  const lines = [
+    `${th.fg(look.color, look.icon)} ${th.bold(`run ${shortId(card.id)}`)} ${th.fg("dim", ICON.dot)} ${th.fg("muted", card.kind)} ${th.fg("dim", ICON.dot)} ${th.fg(look.color, card.state.replace(/_/g, " "))}`,
+  ];
+  if (card.title) lines.push(`  ${th.fg("text", clip(card.title, 90))}`);
+  if (card.prUrl) lines.push(`  ${th.fg("success", ICON.pr)} ${th.fg("accent", card.prUrl)} ${th.fg("dim", "(merge is yours)")}`);
+  if (card.stopReason) for (const b of bullets(card.stopReason, 3, 90)) lines.push(`  ${th.fg("dim", b)}`);
+  if (card.delegation) lines.push(`  ${th.fg("warning", `${ICON.warn} plan ${card.delegation}`)}`);
+  lines.push(`  ${th.fg("muted", "audit:")} ${th.fg("accent", `lu run audit ${shortId(card.id)}`)}`);
   return lines;
 }
 
@@ -211,6 +273,26 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
   let reserved = 0;
   /** Runs already announced as needing a person. */
   let flagged = new Set<string>();
+  /** Ticket titles, looked up once per ticket (kept across stop(): titles rarely change). */
+  const titles = new Map<string, string>();
+  const asked = new Set<string>();
+
+  async function lookupTitles(runs: WatchedRun[], signal?: AbortSignal) {
+    const client = deps.client();
+    if (!client) return;
+    const missing = [...new Set(runs.map((r) => r.ticket).filter((x): x is string => !!x && !asked.has(x)))].slice(0, 4);
+    for (const id of missing) {
+      asked.add(id);
+      try {
+        const r = await client.run(["tickets", "show", id, "--json"], { signal, timeoutMs: 10_000 });
+        const j = r.json as any;
+        const title = str(j?.title) ?? str(j?.ticket?.title);
+        if (r.ok && title) titles.set(id, title);
+      } catch {
+        asked.delete(id);
+      }
+    }
+  }
 
   const activeRuns = () => [...known.values()];
   /** The counts last reported through onChange; reset on stop(). */
@@ -228,11 +310,21 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     }
   }
 
+  /** Forward an inferred runtime event; a throwing listener never stops the watcher. */
+  function emit(ev: RuntimeWatchEvent) {
+    try {
+      deps.onEvent?.(ev);
+    } catch {
+      /* best effort */
+    }
+  }
+
   function render() {
     ui((c) => {
     const runs = activeRuns();
     const t = now();
-    c.ui.setWidget(WATCH_KEY, widgetLines(runs, t));
+    if (c.mode === "tui" && widgetLines(runs, t)) c.ui.setWidget(WATCH_KEY, (_tui, theme) => ({ render: (w: number) => new Lines(widgetLines(runs, t, theme, titles, 5, w) ?? []).render(w), invalidate() {} }));
+    else c.ui.setWidget(WATCH_KEY, widgetLines(runs, t, plainTheme, titles));
     const counts = statusText(runs) ?? "";
     if (counts !== lastCounts) {
       lastCounts = counts;
@@ -254,17 +346,26 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     if (client && finalState.toLowerCase() === "published") {
       try {
         const r = await client.run(["publication", run.id, "--json"], { signal: abort?.signal, timeoutMs: 20_000 });
-        if (r.ok) prUrl = prUrlOf(r.json);
+        if (r.ok) prUrl = prUrlOf(r.json) ?? publicationOf(r.json)?.prUrl;
       } catch {
         /* card without PR url */
       }
     }
+    prUrl ??= run.prUrl ?? known.get(run.id)?.prUrl;
     if (gen !== generation || !pi) return;
     const delegation = run.plan ? delegations.get(run.plan) : undefined;
     const card: RunResultCard = { id: run.id, kind: run.kind, state: finalState, outcome, prUrl, stopReason, ...(delegation ? { delegation } : {}), at: now() };
     const level = outcome === "success" ? "info" : outcome === "cancelled" ? "warning" : "error";
+    const base = { state: finalState, kind: run.kind, ...(run.ticket ? { ticket: run.ticket } : {}), ...(stopReason ? { reason: stopReason } : {}) };
+    const handsOff = /hands.?off/i.test(`${finalState} ${stopReason ?? ""}`);
+    emit({
+      runId: run.id,
+      kind: outcome === "success" ? "run.completed" : outcome === "cancelled" ? "run.cancelled" : handsOff ? "workflow.hands_off_stopped" : "run.failed",
+      payload: outcome === "failure" ? { ...base, reason: stopReason ?? `${run.kind} run ended ${finalState}` } : base,
+    });
     const summary = `Luuna run ${shortId(run.id)} (${run.kind}) ${finalState}${prUrl ? `: ${prUrl}` : ""}${stopReason ? ` (${stopReason})` : ""}${delegation ? `; plan ${delegation}` : ""}`;
-    ui((c) => c.ui.notify(summary, level));
+    if (run.ticket && titles.has(run.ticket)) card.title = titles.get(run.ticket);
+    ui((c) => (deps.notify ? deps.notify(c, cardLines(card).join("\n"), level) : c.ui.notify(cardLines(card).join("\n"), level)));
     if (gen !== generation || !pi) return;
     pi.appendEntry<RunResultCard>(RUN_ENTRY_TYPE, card);
     if (deps.settings().wakeAgent) {
@@ -283,7 +384,19 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     if (polls++ % HEALTH_EVERY === 0) {
       try {
         const h = await client.health(signal);
-        healthInfo = "error" in h ? { error: h.error } : { status: h.status, build: h.build_identity };
+        const before = healthInfo.build;
+        healthInfo = "error" in h ? { ...healthInfo, error: h.error } : { status: h.status, build: h.build_identity };
+        // The runtime was rebuilt and restarted under this session: say so once and redraw the footer.
+        const after = healthInfo.build;
+        if (before && after && before !== after && gen === generation) {
+          const b8 = (x: string) => x.replace(/^sha256:/, "").slice(0, 8);
+          const msg = `runtime restarted (new build): ${b8(before)} → ${b8(after)}`;
+          ui((c) => {
+            if (deps.notify) deps.notify(c, msg, "warning");
+            else c.ui.notify(msg, "warning");
+            deps.onChange?.(c);
+          });
+        }
       } catch (e) {
         healthInfo = { error: e instanceof Error ? e.message : String(e) };
       }
@@ -297,6 +410,15 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     if (gen !== generation || !res.ok) return;
     const project = deps.project();
     const runs = parseRuns(res.json).filter((r) => !project || !r.project || r.project === project);
+    // A hands-off run stays `reviewed` after it opens its PR: one with an open publication is published.
+    await Promise.all(runs.filter((r) => mayHavePr(r.state)).map(async (r) => {
+      const pub = await openPublication(client, r.id, now(), signal).catch(() => undefined);
+      if (pub) {
+        r.state = "published";
+        if (pub.prUrl) r.prUrl = pub.prUrl;
+      }
+    }));
+    if (gen !== generation) return;
     const byId = new Map(runs.map((r) => [r.id, r]));
     const next = new Map<string, WatchedRun>();
     for (const r of runs) if (isActiveState(r.state)) next.set(r.id, r);
@@ -310,14 +432,23 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
       }
     }
     for (const r of next.values()) {
+      const before = known.get(r.id);
+      if (seeded && before && before.state !== r.state) {
+        emit({ runId: r.id, kind: "run.state_changed", payload: { state: r.state, from: before.state, kind: r.kind, ...(r.ticket ? { ticket: r.ticket } : {}) } });
+      }
       if (needsPerson(r.state) && !flagged.has(r.id)) {
         flagged.add(r.id);
-        ui((c) => c.ui.notify(`Luuna run ${shortId(r.id)} (${r.kind}${r.ticket ? `, ${r.ticket}` : ""}) needs a person: ${r.state}. Check lu_runtime run show ${r.id}.`, "warning"));
+        emit({ runId: r.id, kind: "run.needs_human", payload: { state: r.state, kind: r.kind, labels: ["needs-human"], reason: `${r.kind} run waits on a person: ${r.state}`, ...(r.ticket ? { ticket: r.ticket } : {}) } });
+        ui((c) => (deps.notify ?? ((x: ExtensionContext, m: string, l: "info" | "warning" | "error") => x.ui.notify(m, l)))(c, `${ICON.waiting} luuna run ${shortId(r.id)} · ${r.kind}${r.ticket ? ` · ${ticketLabel(r.ticket, titles)}` : ""}\n  needs you: ${waitingFor(r.state)}\n  next: lu run show ${shortId(r.id)}`, "warning"));
       }
     }
     known = next;
     seeded = true;
     render();
+    const before = titles.size;
+    await lookupTitles([...next.values()], signal);
+    if (gen !== generation) return;
+    if (titles.size !== before) render();
     release();
     for (const [run, state, reason] of settled) await settle(run, state, reason, gen);
   }
@@ -396,10 +527,12 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
 export function registerRunEntryRenderer(pi: ExtensionAPI): void {
   pi.registerEntryRenderer<RunResultCard>(RUN_ENTRY_TYPE, (entry, _opts, theme) => {
     const card = entry.data;
-    if (!card) return new Text(theme.fg("dim", "[luuna run] (no data)"), 0, 0);
-    const color = card.outcome === "success" ? "success" : card.outcome === "cancelled" ? "warning" : "error";
-    const [head, ...rest] = cardLines(card);
-    return new Text([theme.fg(color, head!), ...rest.map((l) => theme.fg("dim", l))].join("\n"), 0, 0);
+    return new Lines(card ? cardLines(card, theme) : [theme.fg("dim", `${ICON.brand} luuna run (no data)`)]);
+  });
+  // The follow-up message the watcher sends the agent shows as the same card (its text stays the model's).
+  pi.registerMessageRenderer<RunResultCard>(RUN_ENTRY_TYPE, (message, _opts, theme) => {
+    const card = message.details;
+    return new Lines(card ? cardLines(card, theme) : [theme.fg("dim", `${ICON.brand} luuna run`)]);
   });
 }
 
@@ -477,12 +610,12 @@ async function lookupProject(client: ProjectLookupClient, cwd: string, signal?: 
  * session_shutdown. The client, project and watch settings are read fresh on every start, and the
  * run state is rebuilt from the runtime, never carried over from a previous session.
  */
-export function createRuntimeWatch(pi: ExtensionAPI, host: LuunaHost, onChange?: (ctx: ExtensionContext) => void): { start(ctx: ExtensionContext): void; stop(): void; watcher: RunWatcher } {
+export function createRuntimeWatch(pi: ExtensionAPI, host: LuunaHost, onChange?: (ctx: ExtensionContext) => void, notify?: RunWatcherDeps["notify"], onEvent?: RunWatcherDeps["onEvent"]): { start(ctx: ExtensionContext): void; stop(): void; watcher: RunWatcher } {
   let project: string | undefined;
   // The defaults of src/settings.ts: wakeAgent is true with autonomy "full" (the default); loadSettings overrides.
   let settings = { intervalMs: 15_000, wakeAgent: true };
   let gen = 0;
-  const watcher = createRunWatcher({ client: () => host.runtime?.(), project: () => project, settings: () => settings, onChange });
+  const watcher = createRunWatcher({ client: () => host.runtime?.(), project: () => project, settings: () => settings, onChange, notify, onEvent });
   return {
     watcher,
     start(ctx) {
@@ -512,15 +645,15 @@ export function createRuntimeWatch(pi: ExtensionAPI, host: LuunaHost, onChange?:
 export const RUNS_COMMAND = "luuna-runs";
 
 /** The /luuna-runs text: this project's runs, executing first, then waiting, then finished; newest first within each. */
-export function runsListing(runs: WatchedRun[], now: number, max = 30): string {
+export function runsListing(runs: WatchedRun[], now: number, max = 30, titles?: Titles): string {
   if (!runs.length) return "No runtime runs for this project.";
   const sorted = byExecuting(runs);
   const exec = sorted.filter((r) => isExecutingState(r.state)).length;
   const waiting = sorted.filter((r) => isWaitingState(r.state)).length;
-  const lines = [`${exec} executing, ${waiting} waiting, of ${runs.length} run(s) (* executing, ~ waiting; id  kind  ticket  state  age  cost):`];
-  for (const r of sorted.slice(0, max)) lines.push(`${isExecutingState(r.state) ? "*" : isWaitingState(r.state) ? "~" : " "} ${runLine(now)(r)}`);
-  if (sorted.length > max) lines.push(`... ${sorted.length - max} more; see lu_runtime run list.`);
-  return lines.join("\n");
+  const head = `${ICON.brand} luuna runs ${ICON.dot} ${ICON.executing} ${exec} executing ${ICON.dot} ${ICON.waiting} ${waiting} waiting ${ICON.dot} ${runs.length} total`;
+  const rows = columns(sorted.slice(0, max).map((r) => runCells(r, now, plainTheme, titles))).map((l) => `  ${l}`);
+  if (sorted.length > max) rows.push(`  +${sorted.length - max} more · lu run list`);
+  return [head, ...rows].join("\n");
 }
 
 /** /luuna-runs: list this project's runs. Reads only. */
@@ -537,7 +670,13 @@ export function registerRunsCommand(pi: ExtensionAPI, host: LuunaHost, opts: { w
       if (!r.ok) return tell(`lu run list failed (exit ${r.code}): ${(r.stderr || r.stdout).trim().slice(0, 400)}`, "error");
       const project = await resolveProjectId(client, ctx.cwd, ctx.signal);
       const runs = parseRuns(r.json).filter((x) => !project || !x.project || x.project === project);
-      tell(runsListing(runs, (opts.now ?? Date.now)()), "info");
+      const titles = new Map<string, string>();
+      for (const id of [...new Set(runs.map((x) => x.ticket).filter((x): x is string => !!x))].slice(0, 10)) {
+        const t = await client.run(["tickets", "show", id, "--json"], { signal: ctx.signal, timeoutMs: 10_000 }).catch(() => undefined);
+        const title = str((t?.json as any)?.title);
+        if (title) titles.set(id, title);
+      }
+      tell(runsListing(runs, (opts.now ?? Date.now)(), 30, titles), "info");
     },
   });
 }

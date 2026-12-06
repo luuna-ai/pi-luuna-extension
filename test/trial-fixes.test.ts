@@ -60,14 +60,15 @@ test("bug 1: the watcher's queue ignores waiting runs, and the widget lists exec
   await w.poll();
   assert.equal(await p, true);
   const lines: string[] = ui.widgets.get(WATCH_KEY);
-  assert.match(lines[0]!, /validating/);
-  const waitAt = lines.findIndex((l) => /^waiting \(42\):/.test(l));
-  assert.ok(waitAt > 0, lines.join("\n"));
+  assert.match(lines[0]!, /◐ 3 executing · ◌ 42 waiting/);
+  assert.match(lines[1]!, /validating/);
+  assert.ok(lines.length <= 7, lines.join("\n"));
+  assert.match(lines.at(-1)!, /\+40 more/);
   assert.equal(ui.status.get(WATCH_KEY), undefined, "the watcher sets no status of its own");
   assert.equal(statusText(w.active()), "3 executing (validating) · 42 waiting");
   const listing = runsListing(parseRuns(state.runs), NOW);
-  assert.match(listing, /^3 executing, 42 waiting, of 162/);
-  assert.match(listing.split("\n")[1]!, /^\* /);
+  assert.match(listing, /◐ 3 executing · ◌ 42 waiting · 162 total/);
+  assert.match(listing.split("\n")[1]!, /^  ◐ /);
   assert.equal(statusText(parseRuns([{ id: "a", state: "plan_ready" }])), "0 executing · 1 waiting");
   assert.equal(widgetLines(parseRuns([{ id: "a", state: "completed" }]), NOW), undefined);
   w.stop();
@@ -121,7 +122,7 @@ test("bug 4: run ids show the kind separately and the 8-char short id after the 
   assert.equal(shortId("workflow-9f8e7d6c5b4a"), "9f8e7d6c");
   assert.equal(shortId("0123abcd-4567-89ab-cdef-0123456789ab"), "0123abcd");
   const line = runsListing(parseRuns([{ id: "exploration-1a2b3c4d5e6f", state: "exploring", metadata: { kind: "exploration" } }]), NOW).split("\n")[1]!;
-  assert.match(line, /^\* 1a2b3c4d\s+exploration\s+/);
+  assert.match(line, /^  ◐\s+1a2b3c4d\s+exploration\s+/);
 });
 
 test("bug 5: /luuna status and the dashboard home list the preflight warnings", () => {

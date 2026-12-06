@@ -41,6 +41,8 @@ export function isWaitingState(state: string): boolean {
  * ("exploration-1a2b3c4d..." -> "1a2b3c4d"). A bare UUID keeps its first 8 characters.
  */
 export function shortId(id: string): string {
-  const m = /^([a-z_]*[g-z_][a-z_]*)-(.+)$/i.exec(id);
+  // Every leading "<kind>-" prefix goes: "plan-ticket-153f4c95-..." -> "153f4c95", not "ticket-1".
+  // Only when what follows looks like an id, so "fake-1" or "run-new" stay whole.
+  const m = /^((?:[a-z_]*[g-z_][a-z_]*-)+)([0-9a-f]{8}.*)$/i.exec(id);
   return (m ? m[2]! : id).slice(0, 8);
 }

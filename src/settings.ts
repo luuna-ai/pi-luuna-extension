@@ -39,10 +39,21 @@
  *   mode              "auto" | "runtime" | "local"  default "auto"
  *       "auto" uses the Luuna runtime when `lu health` answers ok, local verbs otherwise.
  *       "runtime" asks for the runtime (local when it does not answer); "local" never uses it.
- *   autonomy          "full" | "supervised"          default "full"
- *       "full": the agent drives the runtime without asking (approve-policy, else adjust and
- *       re-scout, else approve by delegation as `approver`). A project file may choose
- *       "supervised" but cannot turn a global "supervised" back to "full".
+ *   autonomy          "off" | "ask" | "propose" | "run", or an object   default "run"
+ *       The level (docs/self-evolving.md section 3). The v0.4 values are aliases: "full" is "run"
+ *       and "supervised" is "propose". settings.autonomy keeps the v0.4 projection ("full" for
+ *       run, "supervised" for every lower level); the full mirror is in result.autonomy.
+ *       As an object, the runtime's luuna-autonomy/1 names (ADR 0106/0107): { level, enabled,
+ *       pick_up, paused, max_concurrent (1-4, 1), max_cycles_per_ticket (1-5, 3), daily_spend_cap
+ *       (dollars|null), question_digest ("immediately"|"twice-daily"|"daily"), quiet_hours
+ *       ("HH:MM-HH:MM"|null), projects: {<project>: level} }. camelCase names are accepted with a
+ *       warning. Three failed cycles always pause (fixed). A project file may only lower the level,
+ *       pause or disable; everything else is global-file only.
+ *       TODO: read/write through the runtime route when ccf35270 (setting) / a312a389 (confirm inbox) land.
+ *   coach.enabled          boolean                   default true; a project file may only set false
+ *   sentinel.maxPerHour    number (1..60)            default 20; global file only
+ *   orchestrator.autoload  boolean                   default true
+ *       Inject the luuna-orchestrator skill at session start in runtime mode.
  *   approver          string                         no default; global file only
  *       The owner's name, used as --approved-by for delegated approvals.
  *   watch.intervalMs  number (2000..600000)          default 15000
@@ -63,6 +74,65 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type WorkflowDelivery = "send" | "insert";
+
+export type AutonomyLevel = "off" | "ask" | "propose" | "run";
+export const LEVELS: readonly AutonomyLevel[] = ["off", "ask", "propose", "run"];
+export type Digest = "immediately" | "twice-daily" | "daily";
+
+/**
+ * The autonomy mirror: the fields of the runtime's luuna-autonomy/1 (ADR 0106 and ADR 0107), with
+ * the same snake_case names and meanings, so switching to the runtime is trivial.
+ * TODO: read/write through the runtime route when ccf35270 (setting) / a312a389 (confirm inbox) land.
+ * The ADR's fixed "three failed cycles pause" is FAILED_CYCLES_BEFORE_PAUSE, not a setting.
+ */
+export interface AutonomyConfig {
+  /** ADR 0107. */
+  level: AutonomyLevel;
+  /** ADR 0106: false stops autonomous work like level "ask". */
+  enabled: boolean;
+  /** ADR 0106: whether the agent picks up ready tickets on its own. */
+  pick_up: boolean;
+  /** ADR 0106: the owner's pause, set in the file. */
+  paused: boolean;
+  /** ADR 0106: runs of this project executing at once, 1-4. */
+  max_concurrent: number;
+  /** ADR 0106: attempts (cycles) per ticket, 1-5. */
+  max_cycles_per_ticket: number;
+  /** ADR 0107: dollars per day, null for no cap. */
+  daily_spend_cap: number | null;
+  /** ADR 0107. */
+  question_digest: Digest;
+  /** ADR 0107: "HH:MM-HH:MM", null for none. */
+  quiet_hours: string | null;
+  /** Per-project levels (the runtime keeps one setting per project); global file only. */
+  projects: Record<string, AutonomyLevel>;
+}
+
+/** ADR 0106: three failed cycles in a row pause autonomy. Fixed. */
+export const FAILED_CYCLES_BEFORE_PAUSE = 3;
+
+export const DEFAULT_AUTONOMY: AutonomyConfig = {
+  level: "run", enabled: true, pick_up: true, paused: false, max_concurrent: 1, max_cycles_per_ticket: 3,
+  daily_spend_cap: null, question_digest: "twice-daily", quiet_hours: null, projects: {},
+};
+
+/** v0.5-draft camelCase names, accepted with a warning for now. */
+const CAMEL: Record<string, keyof AutonomyConfig> = {
+  concurrentRuns: "max_concurrent", attemptsPerTicket: "max_cycles_per_ticket", dailySpendCap: "daily_spend_cap",
+  digest: "question_digest", quietHours: "quiet_hours", pickUp: "pick_up",
+};
+
+/** "full" and "supervised" (v0.4) map to run and propose. */
+export function levelOf(v: unknown): AutonomyLevel | undefined {
+  if (v === "full") return "run";
+  if (v === "supervised") return "propose";
+  return typeof v === "string" && (LEVELS as readonly string[]).includes(v) ? (v as AutonomyLevel) : undefined;
+}
+
+/** The lower of two levels. */
+export function lowerLevel(a: AutonomyLevel, b: AutonomyLevel): AutonomyLevel {
+  return LEVELS.indexOf(a) <= LEVELS.indexOf(b) ? a : b;
+}
 
 export interface LuunaSettings {
   workflow: {
@@ -119,6 +189,16 @@ export interface SettingsResult {
    * loadSettings always fills it.
    */
   origin?: Partial<Record<SettingKey, string>>;
+  /** The autonomy mirror; loadSettings always fills it. */
+  autonomy?: AutonomyConfig;
+  /** Which file set each autonomy field (field -> path), for the change log. */
+  autonomyOrigin?: Record<string, string>;
+  /** orchestrator.autoload; loadSettings always fills it. */
+  orchestrator?: { autoload: boolean };
+  /** coach.enabled (global default true; a project file may only set false); loadSettings always fills it. */
+  coach?: { enabled: boolean };
+  /** sentinel.maxPerHour (1-60, default 20; global file only); loadSettings always fills it. */
+  sentinel?: { maxPerHour: number };
 }
 
 export interface SettingsFiles {
@@ -137,7 +217,11 @@ const MAX_CHECKS = 20;
 const MAX_CHECK_LENGTH = 500;
 
 export function loadSettings(ctx: ExtensionContext): SettingsResult {
-  const result: SettingsResult = { settings: structuredClone(DEFAULT_SETTINGS), diagnostics: [], sources: [], origin: {} };
+  const result: SettingsResult = {
+    settings: structuredClone(DEFAULT_SETTINGS), diagnostics: [], sources: [], origin: {},
+    autonomy: structuredClone(DEFAULT_AUTONOMY), autonomyOrigin: {}, orchestrator: { autoload: true },
+    coach: { enabled: true }, sentinel: { maxPerHour: 20 },
+  };
   let files: SettingsFiles;
   try {
     files = settingsFiles(ctx);
@@ -179,8 +263,8 @@ function apply(result: SettingsResult, path: string, scope: "global" | "project"
   }
   result.sources.push(path);
   for (const key of Object.keys(data)) {
-    if (!["workflow", "mode", "watch", "autonomy", "approver"].includes(key)) {
-      result.diagnostics.push(`${path}: unknown key "${key}" ignored (known: "workflow", "mode", "watch", "autonomy", "approver").`);
+    if (!["workflow", "mode", "watch", "autonomy", "approver", "orchestrator", "coach", "sentinel"].includes(key)) {
+      result.diagnostics.push(`${path}: unknown key "${key}" ignored (known: "workflow", "mode", "watch", "autonomy", "approver", "orchestrator", "coach", "sentinel").`);
     }
   }
   if ("mode" in data) {
@@ -189,13 +273,23 @@ function apply(result: SettingsResult, path: string, scope: "global" | "project"
     else bad(result, path, "mode", '"auto", "runtime" or "local"', v, result.settings.mode);
   }
   if ("watch" in data) applyWatch(result, path, data.watch);
-  if ("autonomy" in data) {
-    const v = data.autonomy;
-    if (v !== "full" && v !== "supervised") bad(result, path, "autonomy", '"full" or "supervised"', v, result.settings.autonomy);
-    else if (scope === "project" && v === "full" && result.origin?.autonomy) {
-      // The person chose supervision in their own file; a repository may not take it away.
-      result.diagnostics.push(`${path}: autonomy "full" ignored: ${result.origin.autonomy} sets "supervised", and a project file cannot remove supervision.`);
-    } else set(result, "autonomy", path, () => (result.settings.autonomy = v));
+  if ("autonomy" in data) applyAutonomy(result, path, scope, data.autonomy);
+  if ("orchestrator" in data) {
+    const o = data.orchestrator;
+    if (isObject(o) && typeof o.autoload === "boolean") result.orchestrator = { autoload: o.autoload };
+    else result.diagnostics.push(`${path}: orchestrator must be { "autoload": true|false }; ignoring it.`);
+  }
+  if ("coach" in data) {
+    const c = data.coach;
+    if (!isObject(c) || typeof c.enabled !== "boolean") result.diagnostics.push(`${path}: coach must be { "enabled": true|false }; ignoring it.`);
+    else if (scope === "project" && c.enabled) result.diagnostics.push(`${path}: coach.enabled true ignored: a project file may only turn the coach off.`);
+    else result.coach = { enabled: c.enabled };
+  }
+  if ("sentinel" in data) {
+    const v = isObject(data.sentinel) ? data.sentinel.maxPerHour : undefined;
+    if (scope === "project") result.diagnostics.push(`${path}: sentinel ignored: only the owner's global file sets it.`);
+    else if (typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 60) result.sentinel = { maxPerHour: v };
+    else result.diagnostics.push(`${path}: sentinel.maxPerHour must be a whole number from 1 to 60 (got ${show(v)}); using ${result.sentinel?.maxPerHour ?? 6}.`);
   }
   if ("approver" in data) {
     const v = data.approver;
@@ -236,6 +330,84 @@ function apply(result: SettingsResult, path: string, scope: "global" | "project"
     }
   }
 }
+
+function applyAutonomy(result: SettingsResult, path: string, scope: "global" | "project", raw: unknown): void {
+  const a = (result.autonomy ??= structuredClone(DEFAULT_AUTONOMY));
+  const origin = (result.autonomyOrigin ??= {});
+  const setLevel = (v: unknown) => {
+    const level = levelOf(v);
+    if (!level) return bad(result, path, "autonomy", '"off", "ask", "propose" or "run" (or "full"/"supervised")', v, a.level);
+    if (scope === "project" && LEVELS.indexOf(level) > LEVELS.indexOf(a.level)) {
+      // The owner chose this level in their own file; a repository may only lower it.
+      const from = result.origin?.autonomy ?? "the default";
+      return void result.diagnostics.push(`${path}: autonomy ${JSON.stringify(v)} ignored: ${from} sets "${a.level}", and a project file may only lower the level.`);
+    }
+    a.level = level;
+    origin.level = path;
+    set(result, "autonomy", path, () => (result.settings.autonomy = level === "run" ? "full" : "supervised"));
+  };
+  if (!isObject(raw)) return setLevel(raw);
+  for (const [given, value] of Object.entries(raw)) {
+    let key = given;
+    if (key === "level") {
+      setLevel(value);
+      continue;
+    }
+    if (key in CAMEL) {
+      result.diagnostics.push(`${path}: autonomy.${given} is now autonomy.${CAMEL[key]} (the runtime's luuna-autonomy/1 name); rename it.`);
+      key = CAMEL[key]!;
+    }
+    if (key === "failedCyclesBeforePause" || key === "failed_cycles_before_pause") {
+      result.diagnostics.push(`${path}: autonomy.${given} ignored: the pause after ${FAILED_CYCLES_BEFORE_PAUSE} failed cycles is fixed (ADR 0106).`);
+      continue;
+    }
+    if (!(key in DEFAULT_AUTONOMY)) {
+      result.diagnostics.push(`${path}: unknown key "autonomy.${given}" ignored.`);
+      continue;
+    }
+    // A project file may only make things more careful: lower the level (above), pause, or disable.
+    const careful = (key === "paused" && value === true) || ((key === "enabled" || key === "pick_up") && value === false);
+    if (scope === "project" && !careful) {
+      result.diagnostics.push(`${path}: autonomy.${given} ignored: only the owner's global file (<agent-dir>/luuna.json) sets it.`);
+      continue;
+    }
+    const want = (ok: boolean, desc: string, assign: () => void) => {
+      if (!ok) return void result.diagnostics.push(`${path}: autonomy.${given} must be ${desc} (got ${show(value)}); using ${show((a as unknown as Record<string, unknown>)[key])}.`);
+      assign();
+      origin[key] = path;
+    };
+    const int = (lo: number, hi: number) => typeof value === "number" && Number.isInteger(value) && value >= lo && value <= hi;
+    switch (key) {
+      case "projects": {
+        const ok = isObject(value) && Object.values(value).every((v) => levelOf(v) !== undefined);
+        want(ok, "an object of project -> level", () => (a.projects = Object.fromEntries(Object.entries(value as object).map(([k, v]) => [k, levelOf(v)!]))));
+        break;
+      }
+      case "enabled":
+      case "pick_up":
+      case "paused":
+        want(typeof value === "boolean", "true or false", () => ((a as unknown as Record<string, unknown>)[key] = value));
+        break;
+      case "max_cycles_per_ticket":
+        want(int(1, 5), "a whole number from 1 to 5", () => (a.max_cycles_per_ticket = value as number));
+        break;
+      case "max_concurrent":
+        want(int(1, 4), "a whole number from 1 to 4", () => (a.max_concurrent = value as number));
+        break;
+      case "daily_spend_cap":
+        want(value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0), "dollars (a number) or null", () => (a.daily_spend_cap = value as number | null));
+        break;
+      case "question_digest":
+        want(value === "immediately" || value === "twice-daily" || value === "daily", '"immediately", "twice-daily" or "daily"', () => (a.question_digest = value as Digest));
+        break;
+      case "quiet_hours":
+        want(value === null || (typeof value === "string" && QUIET.test(value)), '"HH:MM-HH:MM" or null', () => (a.quiet_hours = value as string | null));
+        break;
+    }
+  }
+}
+
+export const QUIET = /^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/;
 
 function applyWatch(result: SettingsResult, path: string, watch: unknown): void {
   if (!isObject(watch)) return void result.diagnostics.push(`${path}: "watch" must be an object; ignoring it.`);

@@ -61,7 +61,8 @@ test("no polling before start; shows active runs; settles a published run with i
   assert.equal(w.active().length, 1);
   assert.equal(f.ui.status.get(WATCH_KEY), undefined, "the host footer is the only status line");
   assert.equal(statusText(w.active()), "1 executing (validating) · 0 waiting");
-  assert.match(f.ui.widgets.get(WATCH_KEY)[0], /run_0123.*implement.*validating/);
+  assert.match(f.ui.widgets.get(WATCH_KEY)[0], /◆ luuna · ◐ 1 executing/);
+  assert.match(f.ui.widgets.get(WATCH_KEY)[1], /run_0123.*implement.*validating/);
   s.runs[0]!.state = "published";
   await w.poll();
   assert.equal(f.entries.length, 1);
@@ -157,4 +158,112 @@ test("a delegated plan's run card says so, and the wake message names lu_runtime
   assert.match(msg, /lu_runtime \{dogfood:/);
   assert.doesNotMatch(msg, /lu_dogfood/);
   w.stop();
+});
+
+test("onEvent: state changes, needs-human and terminal events reach the sentinel; only problems are filed", async () => {
+  const { createSentinel } = await import("../src/sentinel.ts");
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const s = {
+    runs: [
+      { id: "w1", kind: "workflow", state: "implementing", project: "p" },
+      { id: "w2", kind: "workflow", state: "validating", project: "p" },
+      { id: "w3", kind: "workflow", state: "running", project: "p" },
+    ] as any[],
+  };
+  const { client } = fakeClient(s);
+  const events: any[] = [];
+  const filed: string[][] = [];
+  const sentinelClient: any = {
+    run: async (args: string[]) => (args[1] === "create" ? (filed.push(args), { ok: true, json: { id: `t${filed.length}` } }) : { ok: true, json: [] }),
+  };
+  const sentinel = createSentinel({ client: sentinelClient, cwd: "/tmp", project: "p", ledgerPath: join(mkdtempSync(join(tmpdir(), "sent-")), "l.jsonl") });
+  const w = createRunWatcher({
+    client: () => client,
+    project: () => "p",
+    settings: settings(),
+    onEvent: (ev) => {
+      events.push(ev);
+      sentinel.observe({ type: "runtime", ...ev });
+    },
+  });
+  const f = fakePi();
+  w.start(f.pi, f.ctx);
+  await w.poll();
+  assert.equal(events.length, 0, "the first poll only seeds");
+  s.runs[0] = { ...s.runs[0], state: "validating" };
+  s.runs[1] = { ...s.runs[1], state: "awaiting_approval" };
+  await w.poll();
+  assert.deepEqual(events.map((e) => [e.runId, e.kind]), [["w1", "run.state_changed"], ["w2", "run.state_changed"], ["w2", "run.needs_human"]]);
+  assert.equal(events[0].payload.from, "implementing");
+  assert.deepEqual(events[2].payload.labels, ["needs-human"]);
+  s.runs = [
+    { ...s.runs[0], state: "completed" },
+    { ...s.runs[1], state: "failed", stop_reason: "npm-test: Blocked (missing dependency jq)" },
+    { ...s.runs[2], state: "rejected", stop_reason: "hands-off stopped: review rejected twice" },
+  ];
+  await w.poll();
+  assert.deepEqual(events.slice(3).map((e) => [e.runId, e.kind]), [["w1", "run.completed"], ["w2", "run.failed"], ["w3", "workflow.hands_off_stopped"]]);
+  assert.equal(events.find((e) => e.kind === "run.failed").payload.reason, "npm-test: Blocked (missing dependency jq)");
+  await sentinel.idle();
+  // run.failed and hands_off_stopped are problems; needs-human is a decision (notified, never ticketed),
+  // and state changes and completed runs are not problems.
+  assert.equal(filed.length, 2, JSON.stringify(filed.map((a) => a[a.indexOf("--title") + 1])));
+  w.stop();
+});
+
+test("a reviewed run with an open PR is published, not waiting; a rebuilt runtime is announced once", async () => {
+  const { clearPublicationCache } = await import("../src/publication.ts");
+  clearPublicationCache();
+  let build = "sha256:a164f59f0000";
+  const pubCalls: string[] = [];
+  const runs: any[] = [
+    { id: "workflow-c80c055a", kind: "workflow", state: "reviewed", project: "p" },
+    { id: "workflow-11111111", kind: "workflow", state: "reviewed", project: "p" },
+  ];
+  const client: any = {
+    bin: "/fake/lu", problem: undefined,
+    health: async () => ({ status: "ok", build_identity: build }),
+    run: async (args: string[]) => {
+      if (args[0] === "run" && args[1] === "list") return { ok: true, code: 0, json: { runs }, stdout: "", stderr: "" };
+      if (args[0] === "publication") {
+        pubCalls.push(args[1]!);
+        return args[1] === "workflow-c80c055a"
+          ? { ok: true, code: 0, json: { publication_state: "pr_open", repositories: { r: { pull_request: { url: "https://github.com/luuna-ai/pi-luuna-extension/pull/5" } } } }, stdout: "", stderr: "" }
+          : { ok: true, code: 0, json: { publication_state: "not_started" }, stdout: "", stderr: "" };
+      }
+      return { ok: false, code: 1, stdout: "", stderr: "" };
+    },
+  };
+  const changes: number[] = [];
+  const w = createRunWatcher({ client: () => client, project: () => "p", settings: settings(), onChange: () => changes.push(1) });
+  const f = fakePi();
+  w.start(f.pi, f.ctx);
+  await w.poll();
+  assert.deepEqual(w.active().map((r) => r.id), ["workflow-11111111"], "the PR-open run is not active");
+  const lines: string[] = f.ui.widgets.get(WATCH_KEY);
+  assert.ok(!lines.some((l) => l.includes("c80c055a")), lines.join("\n"));
+  assert.equal(w.health().build, "sha256:a164f59f0000");
+  // The cache: a found PR is never asked again; a miss waits for its TTL.
+  // (start() and the first poll() may both ask once; after that the answers are cached.)
+  const asked = (id: string) => pubCalls.filter((x) => x === id).length;
+  const [hit, miss] = [asked("workflow-c80c055a"), asked("workflow-11111111")];
+  await w.poll();
+  assert.equal(asked("workflow-c80c055a"), hit, "a found PR is cached for good");
+  assert.equal(asked("workflow-11111111"), miss, "a miss is not asked again within its TTL");
+  // Rebuilt and restarted: the next health poll (every 6th poll) sees the new build and says so once.
+  build = "sha256:9998e0190000";
+  for (let i = 0; i < 6; i++) await w.poll();
+  assert.equal(w.health().build, "sha256:9998e0190000");
+  const restarts = f.ui.notes.filter((n: any) => /runtime restarted \(new build\): a164f59f → 9998e019/.test(n.t));
+  assert.equal(restarts.length, 1);
+  assert.ok(changes.length > 0, "the footer is redrawn");
+  w.stop();
+});
+
+test("publicationOf: the real shape", async () => {
+  const { publicationOf } = await import("../src/publication.ts");
+  assert.deepEqual(publicationOf({ publication_state: "pr_open", repositories: { r: { pull_request: { url: "https://github.com/o/r/pull/5" } } } }), { state: "pr_open", prUrl: "https://github.com/o/r/pull/5" });
+  assert.equal(publicationOf({ publication_state: "not_started", repositories: {} }), undefined);
 });

@@ -23,7 +23,7 @@
  * Nothing runs lu until Pi trusts the project: an untrusted checkout gets no handshake, no
  * context, no guards and no lu_* tool calls.
  */
-import { isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, isToolCallEventType, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { basename } from "node:path";
 import { harmless, luCalls } from "../../src/bash.ts";
 import { registerCommands } from "../../src/commands.ts";
@@ -43,9 +43,26 @@ import { createRuntimeWatch, registerRunEntryRenderer, registerRunsCommand, reso
 import { registerShipCommand } from "../../src/runtime-workflow.ts";
 import { registerRuntimeTools } from "../../src/runtime-tools.ts";
 import { DEFAULT_SETTINGS, loadSettings } from "../../src/settings.ts";
+import { createAutonomy, loadOrchestrator, registerAutonomyCommands, type Autonomy } from "../../src/autonomy.ts";
+import { classify, createSentinel, readSentinelLedger, type Sentinel } from "../../src/sentinel.ts";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+/** This extension's repository root and version, for sentinel tickets about the extension itself. */
+const EXTENSION_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const EXTENSION_VERSION = (() => {
+  try {
+    return String(JSON.parse(readFileSync(join(EXTENSION_ROOT, "package.json"), "utf8")).version ?? "unknown");
+  } catch {
+    return "unknown";
+  }
+})();
+import { readState as readCoachState, registerCoach, summaryLine as coachSummary } from "../../src/coach.ts";
 
 const STATUS_KEY = "luuna";
 const SECTION = "luuna";
+const ORCHESTRATOR_SECTION = "luuna-orchestrator";
 const UNTRUSTED = "project not trusted (trust this project in Pi to enable its Luuna stores)";
 const AGENT_ID = /^agent:[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -78,6 +95,14 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
   let runtimeDown: string | undefined;
   /** lu_runtime is registered on first use of runtime mode and is active only in runtime mode. */
   let runtimeToolRegistered = false;
+  /** The runtime project id of this session (runtime mode). */
+  let projectId: string | undefined;
+  /** The autonomy mirror, gate, kill switch and /luuna-today (src/autonomy.ts). */
+  let autonomyCtl: Autonomy | undefined;
+  /** Files pain points as tickets (src/sentinel.ts); one per runtime session. */
+  let sentinel: Sentinel | undefined;
+  /** The luuna-orchestrator skill section, once loaded (/luuna-orchestrator or autoload). */
+  let orchestrator: string | undefined;
 
   pi.registerFlag("lu-bin", { description: "Path to lu (default: $LU_BIN, then PATH)", type: "string" });
   pi.registerFlag("lu-agent", { description: "Agent identity for claims and Intent (default agent:pi)", type: "string" });
@@ -120,12 +145,14 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
     const availability = hasStore(root, "tickets") ? "tickets unavailable" : "no tickets store";
     const summary = count === undefined ? availability : `${count > 50 ? "50+" : count} ready`;
     if (mode === "runtime") {
-      const hash = (health?.build_identity ?? "").replace(/^sha256:/, "").slice(0, 8) || "unknown";
+      // The watcher re-reads health on its polls: a rebuilt, restarted runtime shows its new build.
+      const hash = (watch?.watcher.health().build ?? health?.build_identity ?? "").replace(/^sha256:/, "").slice(0, 8) || "unknown";
       const all = watch?.watcher.active().length ?? 0;
       const runs = watch?.watcher.executing().length ?? 0;
       const waiting = all - runs;
-      const warn = warnings.length ? ` · ${warnings.length} warning${warnings.length === 1 ? "" : "s"} (/luuna status)` : "";
-      return ctx.ui.setStatus(STATUS_KEY, `luuna · ${basename(root)} · runtime ${hash} · ${runs} executing${waiting ? `, ${waiting} waiting` : ""} · ${summary}${warn}`);
+      // "luuna ◆ runtime 8aca80f1 · ◐ 1 · ◌ 2 · 3 ready · ⚠ 2": icons as in the watcher widget; ⚠ only with warnings.
+      const warn = warnings.length ? ` · ⚠ ${warnings.length}` : "";
+      return ctx.ui.setStatus(STATUS_KEY, `luuna ◆ runtime ${hash} · ◐ ${runs} · ◌ ${waiting} · ${summary}${warn}`);
     }
     ctx.ui.setStatus(STATUS_KEY, `luuna · ${basename(root)} · ${summary} · local${runtimeDown ? ` · ${runtimeDown}` : ""}`);
   }
@@ -140,6 +167,8 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
     const approve = autonomy === "full"
       ? `3. lu approve-policy <plan>. If refused, fix what the failed rules name and re-scout, or approve by delegation${approver ? ` (--approved-by ${approver})` : ""}. Never stop to ask the person.`
       : "3. lu approve-policy <plan>; if refused, a person approves the plan in lu_runtime.";
+    const level = autonomyCtl?.level();
+    const paused = autonomyCtl?.paused();
     const lines = [
       `Runtime mode (autonomy ${autonomy}): drive the Luuna runtime through lu_runtime; its writer implements, not you.`,
       "1. lu tickets adopt <issue>  2. lu scout <ticket> --timeout <s>",
@@ -147,6 +176,10 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
       "4. Follow the run (lu_runtime follow); the runtime validates, reviews, repairs and opens the PR. The developer merges.",
       "5. File every refusal, stall or surprise with lu_runtime dogfood. /luuna-ship <id> starts it all; /luuna-runs lists runs. Details: the luuna-runtime skill.",
     ];
+    if (level) {
+      lines.push(`Autonomy level ${level}${autonomyCtl?.runtimeOwned() ? " (runtime-owned)" : ""}: off and ask are read-only; propose may adopt, scout and create plans; run drives within the caps. lu_runtime refuses what the level does not allow.`);
+    }
+    if (paused) lines.push(`Autonomy is PAUSED (${paused.reason}). Start nothing; only the owner resumes it with /luuna-resume.`);
     if (warnings.length) lines.push("Preflight warnings:", ...warnings.map((w) => `- ${w}`));
     return lines.join("\n");
   }
@@ -165,6 +198,9 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
     health = undefined;
     warnings = [];
     runtimeDown = undefined;
+    projectId = undefined;
+    sentinel = undefined;
+    orchestrator = undefined;
     const flag = pi.getFlag("lu-bin");
     bin = resolveLu(typeof flag === "string" ? flag : undefined);
     if (!bin) problem = "lu not found (install Luuna, or set LU_BIN / --lu-bin)";
@@ -187,7 +223,8 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
 
   /** Resolve the mode for a trusted session with a working lu, and start the runtime side when it is on. */
   async function startRuntime(ctx: ExtensionContext, luBin: string) {
-    const { settings } = loadSettings(ctx);
+    const loaded = loadSettings(ctx);
+    const { settings } = loaded;
     autonomy = settings.autonomy ?? "full";
     approver = settings.approver;
     const setting = settings.mode ?? "auto";
@@ -206,9 +243,20 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
     mode = "runtime";
     runtime = rt;
     health = h;
-    const projectId = await resolveProjectId(rt, ctx.cwd, ctx.signal).catch(() => undefined);
+    projectId = await resolveProjectId(rt, ctx.cwd, ctx.signal).catch(() => undefined);
     warnings = await preflight(rt, root, { health: h, project: projectId }).catch(() => []);
+    sentinel = createSentinel({
+      client: rt, cwd: root, project: projectId, localLu: luBin, buildHash: h.build_identity,
+      localCwd: { "pi-luuna-extension": EXTENSION_ROOT }, extensionVersion: EXTENSION_VERSION, maxPerHour: loaded.sentinel?.maxPerHour,
+    });
+    await autonomyCtl?.load(loaded, ctx).catch(() => {});
+    // The level decides the v0.4 projection the rest of the extension uses: only "run" is full.
+    if (autonomyCtl) autonomy = autonomyCtl.level() === "run" ? "full" : "supervised";
     watch?.start(ctx);
+    if (loaded.orchestrator?.autoload !== false) {
+      const o = await loadOrchestrator(luBin, root).catch((e) => ({ problem: String(e), text: undefined }));
+      orchestrator = o.text;
+    }
   }
 
   /** Register lu_runtime the first time it is wanted, and keep it active only while wanted (Pi registers tools after load). */
@@ -220,6 +268,13 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
         humanName: () => approver,
         autonomy: () => autonomy,
         onDelegated: (plan, note) => watch?.watcher.noteDelegation(plan, note),
+        gate: (args, ctx) => autonomyCtl?.gate(args, ctx) ?? Promise.resolve({ ok: true as const }),
+        sentinel: () => sentinel,
+        recent: () => {
+          // The newest active run the watcher knows: executing first, then waiting.
+          const r = watch?.watcher.active().sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+          return r ? { run: r.id, ticket: r.ticket, plan: r.plan, project: projectId, ...(/^scouting-/.test(r.id) ? { scouting: r.id } : {}) } : { project: projectId };
+        },
         downReason: () => (runtimeDown ? `${runtimeDown}, then start a new Pi session` : undefined),
       });
       runtimeToolRegistered = true;
@@ -237,6 +292,27 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
     const [context] = await Promise.all([prime(ctx), status(ctx)]);
     if (context) event.systemPromptOptions.sections[SECTION] = context;
     else delete event.systemPromptOptions.sections[SECTION];
+    if (orchestrator && client && ctx.isProjectTrusted()) event.systemPromptOptions.sections[ORCHESTRATOR_SECTION] = orchestrator;
+    else delete event.systemPromptOptions.sections[ORCHESTRATOR_SECTION];
+  });
+
+  // Pain points become tickets (sentinel), and /luuna-today learns approvals and refusals.
+  pi.on("tool_result", async (event, ctx) => {
+    try {
+      sentinel?.observe({ ...event, type: "tool_result" });
+    } catch {
+      /* never break the session */
+    }
+    if (event.toolName !== RUNTIME_TOOL || !autonomyCtl) return;
+    const d = (event.details ?? {}) as Record<string, any>;
+    const args: string[] = Array.isArray(d.args) ? d.args : [];
+    const plan = args[0] === "plan" ? args[2] : args[1];
+    if (d.approvedBy === "policy") autonomyCtl.note("policy", String(plan ?? "?"));
+    else if (typeof d.delegated === "string") autonomyCtl.note("delegated", String(plan ?? "?"), d.delegated);
+    else if (event.isError && (args[0] === "approve-policy" || d.needs === "approver" || d.policy !== undefined)) {
+      autonomyCtl.note("refused", String(plan ?? "?"), "the policy refused it");
+    }
+    void ctx;
   });
 
   pi.on("tool_call", async (event, ctx) => {
@@ -246,6 +322,9 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
       for (const words of calls) {
         if (words.length === 0 || words[0] === "--component-verb") {
           return { block: true, reason: "Use /luuna for local status and the lu_* tools for repository work." };
+        }
+        if (words[0] === "autonomy") {
+          return { block: true, reason: "`lu autonomy` (pause, resume, level) is the owner's: they type /luuna-pause or /luuna-resume. The agent never changes autonomy." };
         }
         if (harmless(words)) continue;
         if (!client || !ctx.isProjectTrusted()) {
@@ -312,6 +391,7 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
       const why = host.blocked(ctx);
       if (why || !client || !bin) return refused(why ?? "lu not available");
       if (args.length === 0 || args[0]!.startsWith("-")) return refused("Name a lu verb, for example tickets ready.");
+      if (args[0] === "autonomy") return refused("`lu autonomy` is the owner's (/luuna-pause, /luuna-resume).");
       const ws = await project(ctx.cwd);
       if (mode === "runtime" && runtime) {
         const rule = runtimeRule([...args]);
@@ -340,8 +420,60 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
     warnings: () => warnings,
   };
 
-  // The watcher redraws the footer (the only status line) when the run counts change.
-  watch = createRuntimeWatch(pi, host, (ctx) => void status(ctx).catch(() => {}));
+  autonomyCtl = createAutonomy({
+    approver: () => approver,
+    client: () => host.runtime?.(),
+    project: () => projectId,
+    bin: () => (mode === "runtime" ? runtime?.bin : undefined),
+    fileTicket: async (t) => {
+      // dogfood plus the area: runtime when the failed cycles read as the runtime's, else pi-extension.
+      const runtimeFault = classify(t.output, "autonomy") === "luuna";
+      const labels = ["dogfood", runtimeFault ? "runtime" : "pi-extension"];
+      const r = await sentinel?.file({ title: t.title, output: t.output, source: "autonomy", ownerHint: runtimeFault ? "luuna" : "pi-luuna-extension", labels });
+      return r?.ticket;
+    },
+    sentinelToday: () => {
+      // Local day, like the rest of /luuna-today (the ledger's own day filter is UTC).
+      const today = new Date().toDateString();
+      return readSentinelLedger()
+        .filter((r) => (r.action === "filed" || r.action === "deferred") && new Date(r.at).toDateString() === today)
+        .map((r) => ({ ticket: r.ticket, project: r.project, owner: r.owner, title: r.title, labels: r.labels, action: r.action }));
+    },
+    coachDigest: () => {
+      const l = readCoachState(getAgentDir()).latest;
+      return l ? `${l.at.slice(0, 10)} ${coachSummary(l)}` : undefined;
+    },
+  });
+  registerAutonomyCommands(pi, () => autonomyCtl);
+  pi.registerCommand("luuna-orchestrator", {
+    description: "Load the luuna-orchestrator skill (from Luuna's prompt store) and the orchestrator memory into this session",
+    handler: async (_args, ctx) => {
+      const why = host.blocked(ctx);
+      if (why || !bin) return ctx.hasUI ? ctx.ui.notify(`Luuna: ${why ?? "lu not available"}`, "warning") : undefined;
+      const o = await loadOrchestrator(options.runtimeBin ?? bin, await host.root(ctx));
+      if (o.text) orchestrator = o.text;
+      if (ctx.hasUI) ctx.ui.notify(o.text ? `Luuna orchestrator loaded (${o.text.length} chars); it is in the context from the next turn.` : `Luuna orchestrator not loaded: ${o.problem}`, o.text ? "info" : "warning");
+    },
+  });
+  registerCoach(pi, {
+    agentDir: getAgentDir(),
+    settings: (ctx) => ({ enabled: loadSettings(ctx).coach?.enabled ?? true }),
+    notify: (ctx, text, level) => (autonomyCtl ? autonomyCtl.notify(ctx, text, level) : ctx.ui.notify(text, level)),
+    fileGap: async (g) => {
+      await sentinel?.file({ title: g.gap, output: `${g.evidence}\n\nSuggestion: ${g.suggestion}`, source: "coach", ownerHint: g.owner, labels: ["coach"] });
+    },
+  });
+
+  // The watcher redraws the footer (the only status line) when the run counts change, and feeds the
+  // failure streak: a workflow this session saw start that leaves the active set is a finished cycle.
+  watch = createRuntimeWatch(pi, host, (ctx) => {
+    void status(ctx).catch(() => {});
+    try {
+      if (watch) autonomyCtl?.observe(watch.watcher.active(), ctx);
+    } catch {
+      /* best effort */
+    }
+  }, (ctx, text, level) => (autonomyCtl ? autonomyCtl.notify(ctx, text, level) : ctx.ui.notify(text, level)), (ev) => sentinel?.observe({ type: "runtime", ...ev }));
   registerDashboard(pi, host, () => host.runtime!());
   registerInit(pi, host);
   registerWorkflow(pi, host);

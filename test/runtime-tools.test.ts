@@ -349,6 +349,6 @@ test("run follow passes the abort signal to its post-end calls", async () => {
   const { followRun } = await import("../src/runtime-tools.ts");
   const ac = new AbortController();
   await followRun(client, "r1", ac.signal, undefined);
-  assert.equal(seen.length, 2);
+  assert.equal(seen.length, 4, "run show before and after, publication, artifact");
   for (const s of seen) assert.equal(s, ac.signal);
 });
