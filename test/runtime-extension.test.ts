@@ -106,12 +106,12 @@ test("runtime mode: footer, context, bash guard and host.run", { skip: !LU && "l
       const probes = fake.envs().filter((e) => e.args[0] === "health");
       assert.ok(probes.length > 0);
       for (const e of probes) assert.equal(e.noAutoStart, "1");
-      await until(() => /1 executing /.test(f.status.get("luuna") ?? ""));
+      await until(() => /◐ 1 /.test(f.status.get("luuna") ?? ""));
       await host.refresh(ctx);
-      await until(() => /1 executing /.test(f.status.get("luuna") ?? ""));
-      assert.match(f.status.get("luuna") ?? "", /^luuna · .+ · runtime feedface · 1 executing · /);
+      await until(() => /◐ 1 /.test(f.status.get("luuna") ?? ""));
+      assert.match(f.status.get("luuna") ?? "", /^luuna ◆ runtime feedface · ◐ 1 · ◌ 0 · /);
       const shown = [...f.status.values()].filter(Boolean).join(" ");
-      assert.equal(shown.match(/executing/g)?.length, 1, `the run counts appear once in the footer: ${shown}`);
+      assert.equal(shown.match(/◐/g)?.length, 1, `the run counts appear once in the footer: ${shown}`);
 
       const event = { systemPromptOptions: { sections: {} as Record<string, string> } };
       await f.emit("before_agent_start", event, ctx);

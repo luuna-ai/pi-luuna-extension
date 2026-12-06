@@ -11,6 +11,7 @@
  * written by whoever edits the repository, so every piece of it goes through clean() before it is
  * painted or shown: no escape sequence or control character from a store reaches the terminal.
  */
+import { relTime, shortId, stateLook, waitingFor } from "./render.ts";
 import { isExecutingState, isWaitingState } from "./run-states.ts";
 import { decodePrintableKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
@@ -229,7 +230,7 @@ export function parseRuns(r: RuntimeRunResult, root: string, project?: string): 
       id,
       status,
       phase: str(x.phase ?? x.stage),
-      ticket: str(x.ticket_id ?? x.ticket),
+      ticket: str(x.ticket_id ?? x.ticket ?? x.metadata?.ticket_id),
       title: str(x.title ?? x.ticket_title),
       at: str(x.created_at ?? x.started_at ?? x.updated_at ?? x.at),
       active: typeof x.active === "boolean" ? x.active : !TERMINAL_RUN.test(status) && isExecutingState(status),
@@ -785,8 +786,12 @@ export function buildView(route: Route, data: Data, paint: Paint = PLAIN): View 
           ? [paint.fg("dim", "Executing first, then waiting, then finished; newest first within each. Read-only here: start, approve, cancel and publish through the agent's lu_runtime tool.")]
           : ["No runs in this project yet."],
         rows: runs.map((r) => ({
-          label: r.id,
-          detail: clean([r.active ? `executing: ${r.status}` : r.waiting ? `waiting: ${r.status}` : r.status, r.phase, r.ticket, r.title, r.at].filter(Boolean).join(" · ")),
+          label: `${stateLook(r.status).icon} ${shortId(r.id)}`,
+          detail: clean(
+            [r.waiting ? waitingFor(r.status) : r.status.replace(/_/g, " "), r.phase, r.title ?? (r.ticket ? `ticket ${shortId(r.ticket)}` : undefined), relTime(r.at, Date.now())]
+              .filter(Boolean)
+              .join(" · "),
+          ),
           action: { type: "open-run", id: r.id } as Action,
         })),
         shortcuts: [refresh],

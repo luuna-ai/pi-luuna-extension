@@ -61,7 +61,8 @@ test("no polling before start; shows active runs; settles a published run with i
   assert.equal(w.active().length, 1);
   assert.equal(f.ui.status.get(WATCH_KEY), undefined, "the host footer is the only status line");
   assert.equal(statusText(w.active()), "1 executing (validating) · 0 waiting");
-  assert.match(f.ui.widgets.get(WATCH_KEY)[0], /run_0123.*implement.*validating/);
+  assert.match(f.ui.widgets.get(WATCH_KEY)[0], /◆ luuna · ◐ 1 executing/);
+  assert.match(f.ui.widgets.get(WATCH_KEY)[1], /run_0123.*implement.*validating/);
   s.runs[0]!.state = "published";
   await w.poll();
   assert.equal(f.entries.length, 1);

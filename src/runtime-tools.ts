@@ -6,12 +6,13 @@
  * Gates: forbidden verbs are refused, `human: "confirm"` verbs need a person in the UI, and the
  * approval hash and approver of `plan approve` come from the confirmed plan, never from the model.
  */
+import { Frame, Lines } from "./render.ts";
+import { callLine, resultCard } from "./runtime-render.ts";
 import { usageProblem } from "./runtime-usage.ts";
 import { runKindProblem, withDefaults } from "./runtime-defaults.ts";
 import { hasVerbSummary, scalarLines, verbSummary } from "./runtime-summaries.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateHead, truncateTail } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { resolveLu, runLu } from "./lu.ts";
 import { workspace } from "./workspace.ts";
@@ -323,6 +324,9 @@ export interface FollowState {
   events: number;
   lastSeq: number;
   failedCheck?: { name?: string; artifact?: string };
+  /** Display only: time since following started, and the latest cost an event reported. */
+  elapsedMs?: number;
+  costUsd?: number;
 }
 
 export function newFollowState(run: string): FollowState {
@@ -333,6 +337,8 @@ export function applyEvent(s: FollowState, e: RunEvent): FollowState {
   s.events++;
   s.lastSeq = Math.max(s.lastSeq, e.seq);
   s.last = e.kind;
+  const cost = obj(e.payload).cost_usd ?? obj(obj(e.payload).usage).cost_usd;
+  if (typeof cost === "number") s.costUsd = cost;
   const k = e.kind.toLowerCase();
   const p = phaseOf(k);
   const failed = /fail|error|reject|stopped|cancel/.test(k);
@@ -474,6 +480,7 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
 /** Follow a run to the end, streaming the phase checklist through onUpdate. Aborting stops following only. */
 export async function followRun(client: RuntimeClient, run: string, signal: AbortSignal | undefined, onUpdate: Update): Promise<Result> {
             const state = newFollowState(run);
+      const startedAt = Date.now();
       const ctl = new AbortController();
       const abort = () => ctl.abort();
       signal?.addEventListener("abort", abort, { once: true });
@@ -484,6 +491,7 @@ export async function followRun(client: RuntimeClient, run: string, signal: Abor
           run,
           (e) => {
             applyEvent(state, e);
+            state.elapsedMs = Date.now() - startedAt;
             onUpdate?.({ content: [{ type: "text", text: checklist(state, true) }], details: { state: structuredClone(state) } });
           },
           { signal: ctl.signal },
@@ -502,6 +510,7 @@ export async function followRun(client: RuntimeClient, run: string, signal: Abor
           { state, ended: false },
         );
       }
+      state.elapsedMs = Date.now() - startedAt;
       const lines = [checklist(state, false)];
       const details: Record<string, unknown> = { state, ended: true };
       const pub = await client.run(["publication", run, "--json"], { signal });
@@ -606,20 +615,17 @@ export function registerRuntimeTools(pi: ExtensionAPI, deps: RuntimeToolDeps): v
       }
       return runVerb(deps, args, signal, ctx);
     },
+    renderShell: "self",
     renderCall(args, theme) {
-      const what = args.dogfood ? `dogfood ${args.dogfood.title ?? ""}` : (args.args ?? []).join(" ");
-      return new Text(theme.fg("toolTitle", theme.bold("lu ")) + theme.fg("accent", what), 0, 0);
+      return new Lines([callLine(args, theme)]);
     },
-    renderResult(result, { expanded, isPartial }, theme) {
-      const t = firstText(result);
-      const s = (result.details as { state?: FollowState } | undefined)?.state;
-      if (s) {
-        const body = checklist(s, !expanded);
-        const extra = !isPartial && expanded ? `\n${t.split("\n").slice(PHASES.length + 2).join("\n")}` : "";
-        return new Text((isPartial ? theme.fg("warning", body) : body) + extra, 0, 0);
-      }
-      const lines = t.split("\n");
-      return new Text(expanded ? t : lines[0] + (lines.length > 1 ? theme.fg("dim", ` (+${lines.length - 1} lines)`) : ""), 0, 0);
+    renderResult(result, { expanded, isPartial }, theme, context) {
+      const hint = context?.keyHint?.("app.tools.expand", "to expand") || undefined;
+      const card = resultCard(
+        { text: firstText(result), details: (result.details ?? {}) as Record<string, unknown>, isError: (result as { isError?: boolean }).isError, expanded, isPartial, hint },
+        theme,
+      );
+      return new Frame(card, theme);
     },
   });
 }

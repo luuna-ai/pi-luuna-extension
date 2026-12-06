@@ -124,8 +124,9 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
       const all = watch?.watcher.active().length ?? 0;
       const runs = watch?.watcher.executing().length ?? 0;
       const waiting = all - runs;
-      const warn = warnings.length ? ` · ${warnings.length} warning${warnings.length === 1 ? "" : "s"} (/luuna status)` : "";
-      return ctx.ui.setStatus(STATUS_KEY, `luuna · ${basename(root)} · runtime ${hash} · ${runs} executing${waiting ? `, ${waiting} waiting` : ""} · ${summary}${warn}`);
+      // "luuna ◆ runtime 8aca80f1 · ◐ 1 · ◌ 2 · 3 ready · ⚠ 2": icons as in the watcher widget; ⚠ only with warnings.
+      const warn = warnings.length ? ` · ⚠ ${warnings.length}` : "";
+      return ctx.ui.setStatus(STATUS_KEY, `luuna ◆ runtime ${hash} · ◐ ${runs} · ◌ ${waiting} · ${summary}${warn}`);
     }
     ctx.ui.setStatus(STATUS_KEY, `luuna · ${basename(root)} · ${summary} · local${runtimeDown ? ` · ${runtimeDown}` : ""}`);
   }

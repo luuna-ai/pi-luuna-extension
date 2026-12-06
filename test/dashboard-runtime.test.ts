@@ -80,7 +80,7 @@ test("home shows runtime health, build hash and active runs; u opens runs", () =
   const step = handleKey(startNav(), home, "u");
   assert.equal(current(step.nav).route.screen, "runs");
   const runs = buildView({ screen: "runs" }, d, PLAIN);
-  assert.deepEqual(runs.rows.map((r) => r.label), ["run-new", "run-old"]);
+  assert.deepEqual(runs.rows.map((r) => r.label.replace(/^\S+ /, "")), ["new", "old"]);
   assert.deepEqual(runs.rows[0]!.action, { type: "open-run", id: "run-new" });
   assert.match(statusText(s), /Runtime\s+ok · build abcdef01/);
 });
