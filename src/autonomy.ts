@@ -26,6 +26,7 @@ import { join } from "node:path";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Frame, cardText, money, shortId } from "./render.ts";
 import { todayCard, type TodayData, type TodaySentinel } from "./today.ts";
+import { mayHavePr, openPublication } from "./publication.ts";
 import { isExecutingState, isActiveState } from "./run-states.ts";
 import { parseRuntimeArgs, positionals, runtimeEnv, runtimeRule, type RuntimeClient } from "./runtime-client.ts";
 import { DEFAULT_AUTONOMY, FAILED_CYCLES_BEFORE_PAUSE, LEVELS, levelOf, lowerLevel, QUIET, type AutonomyConfig, type AutonomyLevel, type SettingsResult } from "./settings.ts";
@@ -378,7 +379,16 @@ export function createAutonomy(deps: AutonomyDeps): Autonomy {
     const r = await c.run(["run", "list", "--json"], { signal, timeoutMs: 15_000 }).catch(() => undefined);
     if (!r?.ok) return undefined;
     const p = deps.project();
-    return runRows(r.json).filter((x) => !p || !x.project || x.project === p);
+    const rows = runRows(r.json).filter((x) => !p || !x.project || x.project === p);
+    // A hands-off run stays `reviewed` after opening its PR: count it as published, with its PR.
+    await Promise.all(rows.filter((x) => mayHavePr(x.state)).map(async (x) => {
+      const pub = await openPublication(c, x.id, now().getTime(), signal).catch(() => undefined);
+      if (pub) {
+        x.state = "published";
+        x.prUrl ??= pub.prUrl;
+      }
+    }));
+    return rows;
   }
 
   async function spendToday(rows: RunRow[], signal?: AbortSignal): Promise<{ total: number; perRun: Map<string, number> }> {

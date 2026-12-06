@@ -16,6 +16,7 @@ import { ICON, Lines, type Th, bullets, clip, columns, money, plainTheme, relTim
 import type { RuntimeClient } from "./runtime-client.ts";
 import type { LuunaHost } from "./host.ts";
 import { loadSettings } from "./settings.ts";
+import { mayHavePr, openPublication, publicationOf } from "./publication.ts";
 import { isActiveState, isExecutingState, isWaitingState, shortId } from "./run-states.ts";
 
 export { isActiveState, isExecutingState, isWaitingState, shortId };
@@ -42,6 +43,8 @@ export interface WatchedRun {
   ticket?: string;
   plan?: string;
   cost?: number;
+  /** The open PR of a run the runtime still lists as reviewed (src/publication.ts). */
+  prUrl?: string;
 }
 
 export interface RunResultCard {
@@ -343,11 +346,12 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     if (client && finalState.toLowerCase() === "published") {
       try {
         const r = await client.run(["publication", run.id, "--json"], { signal: abort?.signal, timeoutMs: 20_000 });
-        if (r.ok) prUrl = prUrlOf(r.json);
+        if (r.ok) prUrl = prUrlOf(r.json) ?? publicationOf(r.json)?.prUrl;
       } catch {
         /* card without PR url */
       }
     }
+    prUrl ??= run.prUrl ?? known.get(run.id)?.prUrl;
     if (gen !== generation || !pi) return;
     const delegation = run.plan ? delegations.get(run.plan) : undefined;
     const card: RunResultCard = { id: run.id, kind: run.kind, state: finalState, outcome, prUrl, stopReason, ...(delegation ? { delegation } : {}), at: now() };
@@ -380,7 +384,19 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     if (polls++ % HEALTH_EVERY === 0) {
       try {
         const h = await client.health(signal);
-        healthInfo = "error" in h ? { error: h.error } : { status: h.status, build: h.build_identity };
+        const before = healthInfo.build;
+        healthInfo = "error" in h ? { ...healthInfo, error: h.error } : { status: h.status, build: h.build_identity };
+        // The runtime was rebuilt and restarted under this session: say so once and redraw the footer.
+        const after = healthInfo.build;
+        if (before && after && before !== after && gen === generation) {
+          const b8 = (x: string) => x.replace(/^sha256:/, "").slice(0, 8);
+          const msg = `runtime restarted (new build): ${b8(before)} → ${b8(after)}`;
+          ui((c) => {
+            if (deps.notify) deps.notify(c, msg, "warning");
+            else c.ui.notify(msg, "warning");
+            deps.onChange?.(c);
+          });
+        }
       } catch (e) {
         healthInfo = { error: e instanceof Error ? e.message : String(e) };
       }
@@ -394,6 +410,15 @@ export function createRunWatcher(deps: RunWatcherDeps): RunWatcher {
     if (gen !== generation || !res.ok) return;
     const project = deps.project();
     const runs = parseRuns(res.json).filter((r) => !project || !r.project || r.project === project);
+    // A hands-off run stays `reviewed` after it opens its PR: one with an open publication is published.
+    await Promise.all(runs.filter((r) => mayHavePr(r.state)).map(async (r) => {
+      const pub = await openPublication(client, r.id, now(), signal).catch(() => undefined);
+      if (pub) {
+        r.state = "published";
+        if (pub.prUrl) r.prUrl = pub.prUrl;
+      }
+    }));
+    if (gen !== generation) return;
     const byId = new Map(runs.map((r) => [r.id, r]));
     const next = new Map<string, WatchedRun>();
     for (const r of runs) if (isActiveState(r.state)) next.set(r.id, r);

@@ -212,3 +212,58 @@ test("onEvent: state changes, needs-human and terminal events reach the sentinel
   assert.equal(filed.length, 2, JSON.stringify(filed.map((a) => a[a.indexOf("--title") + 1])));
   w.stop();
 });
+
+test("a reviewed run with an open PR is published, not waiting; a rebuilt runtime is announced once", async () => {
+  const { clearPublicationCache } = await import("../src/publication.ts");
+  clearPublicationCache();
+  let build = "sha256:a164f59f0000";
+  const pubCalls: string[] = [];
+  const runs: any[] = [
+    { id: "workflow-c80c055a", kind: "workflow", state: "reviewed", project: "p" },
+    { id: "workflow-11111111", kind: "workflow", state: "reviewed", project: "p" },
+  ];
+  const client: any = {
+    bin: "/fake/lu", problem: undefined,
+    health: async () => ({ status: "ok", build_identity: build }),
+    run: async (args: string[]) => {
+      if (args[0] === "run" && args[1] === "list") return { ok: true, code: 0, json: { runs }, stdout: "", stderr: "" };
+      if (args[0] === "publication") {
+        pubCalls.push(args[1]!);
+        return args[1] === "workflow-c80c055a"
+          ? { ok: true, code: 0, json: { publication_state: "pr_open", repositories: { r: { pull_request: { url: "https://github.com/luuna-ai/pi-luuna-extension/pull/5" } } } }, stdout: "", stderr: "" }
+          : { ok: true, code: 0, json: { publication_state: "not_started" }, stdout: "", stderr: "" };
+      }
+      return { ok: false, code: 1, stdout: "", stderr: "" };
+    },
+  };
+  const changes: number[] = [];
+  const w = createRunWatcher({ client: () => client, project: () => "p", settings: settings(), onChange: () => changes.push(1) });
+  const f = fakePi();
+  w.start(f.pi, f.ctx);
+  await w.poll();
+  assert.deepEqual(w.active().map((r) => r.id), ["workflow-11111111"], "the PR-open run is not active");
+  const lines: string[] = f.ui.widgets.get(WATCH_KEY);
+  assert.ok(!lines.some((l) => l.includes("c80c055a")), lines.join("\n"));
+  assert.equal(w.health().build, "sha256:a164f59f0000");
+  // The cache: a found PR is never asked again; a miss waits for its TTL.
+  // (start() and the first poll() may both ask once; after that the answers are cached.)
+  const asked = (id: string) => pubCalls.filter((x) => x === id).length;
+  const [hit, miss] = [asked("workflow-c80c055a"), asked("workflow-11111111")];
+  await w.poll();
+  assert.equal(asked("workflow-c80c055a"), hit, "a found PR is cached for good");
+  assert.equal(asked("workflow-11111111"), miss, "a miss is not asked again within its TTL");
+  // Rebuilt and restarted: the next health poll (every 6th poll) sees the new build and says so once.
+  build = "sha256:9998e0190000";
+  for (let i = 0; i < 6; i++) await w.poll();
+  assert.equal(w.health().build, "sha256:9998e0190000");
+  const restarts = f.ui.notes.filter((n: any) => /runtime restarted \(new build\): a164f59f → 9998e019/.test(n.t));
+  assert.equal(restarts.length, 1);
+  assert.ok(changes.length > 0, "the footer is redrawn");
+  w.stop();
+});
+
+test("publicationOf: the real shape", async () => {
+  const { publicationOf } = await import("../src/publication.ts");
+  assert.deepEqual(publicationOf({ publication_state: "pr_open", repositories: { r: { pull_request: { url: "https://github.com/o/r/pull/5" } } } }), { state: "pr_open", prUrl: "https://github.com/o/r/pull/5" });
+  assert.equal(publicationOf({ publication_state: "not_started", repositories: {} }), undefined);
+});

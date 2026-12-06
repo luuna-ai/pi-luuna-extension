@@ -145,7 +145,8 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
     const availability = hasStore(root, "tickets") ? "tickets unavailable" : "no tickets store";
     const summary = count === undefined ? availability : `${count > 50 ? "50+" : count} ready`;
     if (mode === "runtime") {
-      const hash = (health?.build_identity ?? "").replace(/^sha256:/, "").slice(0, 8) || "unknown";
+      // The watcher re-reads health on its polls: a rebuilt, restarted runtime shows its new build.
+      const hash = (watch?.watcher.health().build ?? health?.build_identity ?? "").replace(/^sha256:/, "").slice(0, 8) || "unknown";
       const all = watch?.watcher.active().length ?? 0;
       const runs = watch?.watcher.executing().length ?? 0;
       const waiting = all - runs;
