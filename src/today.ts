@@ -160,8 +160,8 @@ export function todayCard(d: TodayData, th: Th = plainTheme, now = Date.parse(d.
   body.push(section(`Sentinel (${d.sentinel.length})`));
   body.push(...(d.sentinel.length
     ? columns(d.sentinel.slice(0, 8).map((s) => [
-      th.fg(s.action === "filed" ? "warning" : "dim", s.action === "filed" ? ICON.bug : ICON.dot),
-      th.fg("accent", s.ticket ? shortId(s.ticket) : "-"),
+      s.action === "filed" ? th.fg("warning", ICON.bug) : s.action === "deferred" ? th.fg("warning", ICON.warn) : th.fg("dim", ICON.dot),
+      s.action === "deferred" ? th.fg("warning", "deferred (cap)") : th.fg("accent", s.ticket ? shortId(s.ticket) : "-"),
       th.fg("muted", s.project ?? s.owner),
       th.fg("dim", (s.labels ?? []).join(",")),
       th.fg("text", clip(s.title, 40)),

@@ -435,7 +435,7 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
       // Local day, like the rest of /luuna-today (the ledger's own day filter is UTC).
       const today = new Date().toDateString();
       return readSentinelLedger()
-        .filter((r) => r.action === "filed" && new Date(r.at).toDateString() === today)
+        .filter((r) => (r.action === "filed" || r.action === "deferred") && new Date(r.at).toDateString() === today)
         .map((r) => ({ ticket: r.ticket, project: r.project, owner: r.owner, title: r.title, labels: r.labels, action: r.action }));
     },
     coachDigest: () => {

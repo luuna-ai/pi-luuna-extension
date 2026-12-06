@@ -11,7 +11,7 @@
  *     localLu?,          // local `lu` (src/lu.ts resolveLu()) for the `tickets new-issue` fallback; none -> no fallback
  *     localCwd?,         // per-owner folder for the local fallback, e.g. {"pi-luuna-extension": "<extension repo>"}
  *     ledgerPath?,       // default <agent-dir>/luuna/sentinel.jsonl (PI_CODING_AGENT_DIR or ~/.pi/agent)
- *     maxPerHour?,       // `sentinel.maxPerHour`, default 6
+ *     maxPerHour?,       // `sentinel.maxPerHour`, default 20
  *     buildHash?, extensionVersion?, now?,
  *   });
  *   s.classify(text, source)      -> "luuna" | "pi-luuna-extension" | "project" | "unknown"
@@ -88,7 +88,8 @@ export type SentinelDeps = {
 };
 
 export const MAX_OUTPUT_BYTES = 4096;
-export const DEFAULT_MAX_PER_HOUR = 6;
+/** Generous on purpose (owner: do not optimise for cost); fingerprint dedupe is the real noise guard. */
+export const DEFAULT_MAX_PER_HOUR = 20;
 
 export function defaultLedgerPath(env: NodeJS.ProcessEnv = process.env): string {
   const agentDir = env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");

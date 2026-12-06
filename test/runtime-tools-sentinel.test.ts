@@ -75,6 +75,25 @@ test("runtime events: needs-human is never ticketed; the same stop reason across
   assert.ok(isIntended("", { labels: ["needs-human"] }));
 });
 
+test("dogfood render: only a filed ticket is the bug card; deferred is ⚠, never ✓; the cap defaults to 20", async () => {
+  const { resultLines } = await import("../src/runtime-render.ts");
+  const { plainTheme } = await import("../src/render.ts");
+  const { DEFAULT_MAX_PER_HOUR } = await import("../src/sentinel.ts");
+  const { todayCard } = await import("../src/today.ts");
+  const view = (action: string, extra: Record<string, unknown> = {}) =>
+    resultLines({ text: "Not filed yet: the sentinel's hourly cap is reached", details: { sentinel: { action, owner: "luuna", fingerprint: "f", ...extra } }, expanded: false, isPartial: false }, plainTheme)[0]!;
+  assert.match(view("deferred"), /^⚠ not filed yet hourly cap reached/);
+  assert.match(view("occurrence", { ticket: "ticket-0b10ddb5-a365-45dd-81ee-2462d444f10a" }), /^· already filed 0b10ddb5/);
+  assert.match(view("failed", { error: "boom" }), /^✗ dogfood not filed boom/);
+  for (const a of ["deferred", "occurrence", "failed"]) assert.doesNotMatch(view(a), /✓/);
+  assert.equal(DEFAULT_MAX_PER_HOUR, 20);
+  const card = todayCard({
+    at: "2026-12-06T18:30:00Z", level: "run", runtimeOwned: false, streak: 0, maxStreak: 3, spend: 0, cap: null, runs: [], all: [], approvals: [], refusedPlans: {}, titles: {},
+    sentinel: [{ owner: "luuna", title: "runtime stalled", action: "deferred" }], queued: [], changes: [],
+  });
+  assert.ok(card.body.some((l) => /⚠\s+deferred \(cap\)\s+luuna\s+runtime stalled/.test(l)), card.body.join("\n"));
+});
+
 test("labels: dogfood plus the area", () => {
   assert.deepEqual(labelsFor("luuna", "lu run follow exited 1"), ["dogfood", "runtime"]);
   assert.deepEqual(labelsFor("luuna", "lu tickets list refused the project"), ["dogfood", "missions"]);

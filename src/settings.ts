@@ -51,7 +51,7 @@
  *       pause or disable; everything else is global-file only.
  *       TODO: read/write through the runtime route when ccf35270 (setting) / a312a389 (confirm inbox) land.
  *   coach.enabled          boolean                   default true; a project file may only set false
- *   sentinel.maxPerHour    number (1..60)            default 6; global file only
+ *   sentinel.maxPerHour    number (1..60)            default 20; global file only
  *   orchestrator.autoload  boolean                   default true
  *       Inject the luuna-orchestrator skill at session start in runtime mode.
  *   approver          string                         no default; global file only
@@ -197,7 +197,7 @@ export interface SettingsResult {
   orchestrator?: { autoload: boolean };
   /** coach.enabled (global default true; a project file may only set false); loadSettings always fills it. */
   coach?: { enabled: boolean };
-  /** sentinel.maxPerHour (1-60, default 6; global file only); loadSettings always fills it. */
+  /** sentinel.maxPerHour (1-60, default 20; global file only); loadSettings always fills it. */
   sentinel?: { maxPerHour: number };
 }
 
@@ -220,7 +220,7 @@ export function loadSettings(ctx: ExtensionContext): SettingsResult {
   const result: SettingsResult = {
     settings: structuredClone(DEFAULT_SETTINGS), diagnostics: [], sources: [], origin: {},
     autonomy: structuredClone(DEFAULT_AUTONOMY), autonomyOrigin: {}, orchestrator: { autoload: true },
-    coach: { enabled: true }, sentinel: { maxPerHour: 6 },
+    coach: { enabled: true }, sentinel: { maxPerHour: 20 },
   };
   let files: SettingsFiles;
   try {

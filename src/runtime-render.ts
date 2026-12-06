@@ -352,6 +352,11 @@ const bare = (head: string): Card => ({ head, body: [], bare: true });
 export function resultCard(v: ResultView, th: Th): Card {
   const d = v.details;
   if (d.state) return followCard(o(d.state), v, th);
+  // Dogfood through the sentinel: only a filed ticket is a card with the bug; a deferred one is a warning.
+  const sent = o(d.sentinel);
+  if (sent.action === "deferred") return bare(`${th.fg("warning", `${ICON.warn} not filed yet`)} ${th.fg("dim", "hourly cap reached; kept in the ledger, /luuna-today lists it")}`);
+  if (sent.action === "occurrence") return bare(`${th.fg("dim", `${ICON.dot} already filed`)} ${th.fg("accent", s(sent.ticket) ? shortId(s(sent.ticket)!) : "?")} ${th.fg("dim", "· occurrence recorded")}`);
+  if (sent.action === "failed") return { head: `${th.fg("error", `${ICON.failed} dogfood not filed`)} ${clip(shortenIds(s(sent.error) ?? "unknown error"), 100)}`, body: [], bare: true };
   if (d.id && /^Filed dogfood/.test(v.text)) {
     const title = v.text.replace(/^Filed dogfood ticket \S+: /, "");
     return bare(`${th.fg("warning", ICON.bug)} ${th.fg("muted", "filed")} ${th.fg("accent", s(d.id)!)} ${th.fg("dim", ICON.dot)} ${clip(title, 90)}`);
