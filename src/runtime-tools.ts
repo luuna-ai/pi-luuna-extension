@@ -8,7 +8,7 @@
  */
 import { Frame, Lines } from "./render.ts";
 import { callLine, resultCard } from "./runtime-render.ts";
-import { aliasOf, usageProblem } from "./runtime-usage.ts";
+import { aliasOf, type KnownIds, usageProblem } from "./runtime-usage.ts";
 import type { Owner, Sentinel } from "./sentinel.ts";
 import { runKindProblem, withDefaults } from "./runtime-defaults.ts";
 import { hasVerbSummary, scalarLines, verbSummary } from "./runtime-summaries.ts";
@@ -22,6 +22,8 @@ import { parseRuntimeArgs, type RunEvent, type RuntimeClient, runtimeRule, verbW
 export interface RuntimeToolDeps {
   client: () => RuntimeClient | undefined;
   /** The autonomy gate (src/autonomy.ts), asked before every non-read-only verb; a refusal is returned as an error. */
+  /** Ids of the most relevant recent run (the watcher's), so a retry suggestion is never short of one. */
+  recent?: () => KnownIds;
   /** The sentinel (src/sentinel.ts): the dogfood action files through it (routing, dedupe, rate cap). */
   sentinel?: () => Pick<Sentinel, "file"> | undefined;
   gate?: (args: string[], ctx: ExtensionContext) => Promise<{ ok: true } | { refuse: true; reason: string }>;
@@ -498,7 +500,7 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
       }
       const rule = runtimeRule(args);
       if (!rule) {
-        const why = usageProblem(args)!;
+        const why = usageProblem(args, deps.recent?.() ?? {})!;
         return text(why, { refused: "usage", reason: "not-allowlisted", ...retryOf(why) }, true);
       }
       if (rule.forbidden) return text(`Refused: \`lu ${verbWords(args).join(" ")}\` is never callable by the agent: ${rule.forbidden}`, { refused: "forbidden", forbidden: rule.forbidden }, true);
@@ -507,13 +509,13 @@ export async function runVerb(deps: RuntimeToolDeps, rawArgs: string[], signal: 
       const defaulted = await withDefaults(args, client, ctx.cwd, signal);
       if ("error" in defaulted) return text(defaulted.error, { refused: "defaults" }, true);
       args = defaulted.args;
-      const misuse = usageProblem(args);
+      const misuse = usageProblem(args, deps.recent?.() ?? {});
       if (misuse) return text(misuse, { refused: "usage", ...retryOf(misuse) }, true);
       const { verb, rest } = parseRuntimeArgs(args);
       if (verb[0] === "scout" && args.includes("--follow")) {
         return text(
           `lu scout --follow is not run here: it blocks until the scouts finish, longer than one tool call should. Start it without --follow (lu_runtime {args:["scout","${rest[0] ?? "<ticket>"}"]}), then check it with lu_runtime {args:["scouting","<scouting-id>"]}.`,
-          { refused: "usage", reason: "scout-follow", retry: { args: ["scout", ...rest.slice(0, 1)] } },
+          { refused: "usage", reason: "scout-follow", ...(rest[0] ? { retry: { args: ["scout", rest[0]] } } : {}) },
           true,
         );
       }

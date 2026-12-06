@@ -63,7 +63,7 @@ test("T1/T3: the today card is framed, sectioned, uses titles and short ids, nev
   assert.match(out[0]!, /^╭─ ◆ luuna today .* ◌ 2 waiting on you ─+╮$/);
   assert.match(text, /◌ 040fab04\s+README: how to try a working copy/);
   assert.match(text, /🐞\s+808f516c\s+pi-luuna-extension\s+dogfood,pi-extension\s+Runtime status discovery/);
-  assert.match(text, /\$1\.23 of \$20\.00 daily cap/);
+  assert.match(text, /\$1\.23 today in this project · \$20\.00 daily cap/);
 });
 
 test("T5: status, whoami and info map to real verbs", () => {
@@ -71,4 +71,43 @@ test("T5: status, whoami and info map to real verbs", () => {
   assert.match(aliasOf(["status"])!.note, /lu health/);
   assert.deepEqual(aliasOf(["whoami"])?.args, ["health"]);
   assert.deepEqual(aliasOf(["info"])?.args, ["health"]);
+});
+
+test("0b10ddb5: a retry never lacks a required id: the caller's, else a known recent one, else an explicit 'needs'", async () => {
+  const { retryFor, usageProblem, RUNTIME_USAGE } = await import("../src/runtime-usage.ts");
+  const { runtimeRule } = await import("../src/runtime-client.ts");
+  // The caller's id is kept.
+  assert.equal(retryFor(["scoutings", "41965dbf"]), 'retry: {"args":["scouting","41965dbf"]}');
+  // No id given: the watcher's most relevant scouting fills it.
+  assert.equal(retryFor(["scoutings"], { scouting: "scouting-41965dbf" }), 'retry: {"args":["scouting","scouting-41965dbf"]}');
+  // Nothing known: say what is needed and how to find it, never a call that would fail.
+  const needs = retryFor(["scoutings"])!;
+  assert.match(needs, /^retry needs <scouting-id> \(<scouting-id>: find one with lu run list/);
+  assert.ok(!needs.startsWith("retry: "), "not a runnable retry");
+  // Every runnable retry the refusal emits names every required argument of its verb.
+  const cases: [string[], Record<string, string>][] = [
+    [["scoutings"], {}], [["scoutings", "41965dbf"], {}], [["run", "folow"], { run: "r1" }], [["plan", "shwo"], { plan: "p1" }],
+    [["tickets", "shows"], { ticket: "t1" }], [["publications"], {}], [["approve-policys"], { plan: "p1" }],
+  ];
+  for (const [args, known] of cases) {
+    const line = usageProblem(args, known)!.split("\n").at(-1)!;
+    if (!line.startsWith("retry: ")) {
+      assert.match(line, /^retry needs </, line);
+      continue;
+    }
+    const call: string[] = JSON.parse(line.slice(7)).args;
+    assert.ok(runtimeRule(call), `allowlisted: ${call.join(" ")}`);
+    const usage = Object.entries(RUNTIME_USAGE).find(([k]) => call.join(" ").startsWith(`${k} `) || call.join(" ") === k)?.[1] ?? "";
+    const required = usage.split(" ").filter((p) => p.startsWith("<")).length;
+    const verbLen = usage.split(" ").filter((p) => !/^[<[]|^\.\.\.$|^--/.test(p)).length;
+    assert.ok(call.length - verbLen >= required, `${args.join(" ")} -> ${call.join(" ")} lacks an id (usage ${usage})`);
+    assert.ok(!call.some((a) => a.startsWith("<")), `no placeholder in a runnable retry: ${call.join(" ")}`);
+  }
+});
+
+test("spend: scouting costs count (usage.cost_usd from lu scouting; micros from run candidate)", async () => {
+  const { costOf } = await import("../src/autonomy.ts");
+  assert.equal(costOf({ usage: { cost_usd: 0.289055, tokens: 285552 } }), 0.289055);
+  assert.equal(costOf({ usage: { cost_usd_micros: 1_230_000 } }), 1.23);
+  assert.equal(costOf({ id: "x", metadata: { kind: "baseline" } }), 0);
 });

@@ -170,7 +170,7 @@ export function todayCard(d: TodayData, th: Th = plainTheme, now = Date.parse(d.
 
   body.push(section("Coach"), d.coach ? th.fg("text", d.coach) : th.fg("dim", "none yet"));
 
-  body.push(section("Spend"), `${th.fg("text", money(d.spend) || "$0.00")}${th.fg("dim", d.cap !== null ? ` of ${money(d.cap)} daily cap` : " · no daily cap")}`);
+  body.push(section("Spend"), `${th.fg("text", money(d.spend) || "$0.00")} ${th.fg("muted", "today in this project")}${th.fg("dim", d.cap !== null ? ` · ${money(d.cap)} daily cap` : " · no daily cap")}`);
 
   body.push(section("Autonomy"));
   body.push(`${th.fg("text", `level ${d.level}`)}${th.fg("dim", d.runtimeOwned ? " (runtime-owned)" : " (local)")}${d.paused ? ` ${th.fg("error", `${ICON.cancelled} paused: ${d.paused}`)}` : ""}${th.fg("dim", ` · failure streak ${d.streak}/${d.maxStreak}`)}`);

@@ -164,8 +164,11 @@ export function runRows(json: unknown): RunRow[] {
 /** Pure: usage.cost_usd from `lu run show --json` (also accepts a top-level cost_usd). */
 export function costOf(json: unknown): number {
   const o = obj(json);
-  const c = obj(o.usage).cost_usd ?? o.cost_usd ?? obj(obj(o.run).usage).cost_usd;
-  return typeof c === "number" && Number.isFinite(c) ? c : 0;
+  const u = obj(o.usage);
+  const c = u.cost_usd ?? o.cost_usd ?? obj(obj(o.run).usage).cost_usd ?? obj(o.metadata).cost_usd;
+  if (typeof c === "number" && Number.isFinite(c)) return c;
+  const micros = u.cost_usd_micros ?? o.cost_usd_micros;
+  return typeof micros === "number" && Number.isFinite(micros) ? micros / 1e6 : 0;
 }
 
 const FAILED = /^(failed|failure|error|errored|stopped|aborted|cancelled|canceled|abandoned|interrupted|rejected|expired|timed_out)$/i;
@@ -383,9 +386,19 @@ export function createAutonomy(deps: AutonomyDeps): Autonomy {
     const perRun = new Map<string, number>();
     if (!c) return { total: 0, perRun };
     const today = rows.filter((r) => sameDay(r.createdAt, now())).slice(0, 50);
+    // `run show` carries no usage (real shape, 2026-12-06). Scoutings report usage.cost_usd through
+    // `lu scouting <id>`; workflows through `lu run candidate <id>` (usage.cost_usd_micros); baselines
+    // run local checks and cost nothing.
+    const ask = async (args: string[]) => {
+      const s = await c.run(args, { signal, timeoutMs: 10_000 }).catch(() => undefined);
+      return s?.ok ? costOf(s.json) : 0;
+    };
     await Promise.all(today.map(async (r) => {
-      const s = await c.run(["run", "show", r.id, "--json"], { signal, timeoutMs: 10_000 }).catch(() => undefined);
-      perRun.set(r.id, s?.ok ? costOf(s.json) : costOf(r.raw));
+      let cost = costOf(r.raw);
+      if (!cost && /scout/i.test(r.kind ?? r.id)) cost = await ask(["scouting", r.id, "--json"]);
+      if (!cost && /workflow|implement/i.test(r.kind ?? "")) cost = await ask(["run", "candidate", r.id, "--json"]);
+      if (!cost) cost = await ask(["run", "show", r.id, "--json"]);
+      perRun.set(r.id, cost);
     }));
     return { total: [...perRun.values()].reduce((a, b) => a + b, 0), perRun };
   }

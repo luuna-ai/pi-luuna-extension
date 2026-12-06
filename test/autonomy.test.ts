@@ -287,7 +287,7 @@ test("today: runs, PRs, approvals (policy vs delegated), waiting on owner, senti
   assert.match(screen, /── Waiting on you \(2\)[\s\S]*needs human[\s\S]*next: lu run show[\s\S]*failed[\s\S]*next: lu run audit/);
   assert.match(screen, /🐞\s+aaaabbbb\s+luuna\s+dogfood,runtime\s+runtime refused/);
   assert.match(screen, /coach: 2 suggestions/);
-  assert.match(screen, /\$2\.00 of \$20\.00 daily cap/);
+  assert.match(screen, /\$2\.00 today in this project · \$20\.00 daily cap/);
   assert.doesNotMatch(screen, /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/);
 });
 

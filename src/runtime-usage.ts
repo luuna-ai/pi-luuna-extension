@@ -86,16 +86,62 @@ export function aliasOf(args: string[]): { args: string[]; note: string } | unde
   return undefined;
 }
 
-/** The exact corrected call for a refused one: the closest usage's verb with the caller's positional args. */
-export function retryFor(args: string[]): string | undefined {
+/** Ids the extension knows (the watcher's most relevant recent run), to fill a retry the caller left short. */
+export interface KnownIds {
+  run?: string;
+  ticket?: string;
+  plan?: string;
+  scouting?: string;
+  project?: string;
+}
+
+/** Placeholder -> which known id fills it, and how a person finds one. */
+const SLOTS: Record<string, { key?: keyof KnownIds; find: string }> = {
+  "<run>": { key: "run", find: "lu run list" },
+  "<ticket>": { key: "ticket", find: "lu tickets list" },
+  "<plan>": { key: "plan", find: "lu plan list" },
+  "<scouting-id>": { key: "scouting", find: "lu run list (the scouting-… runs)" },
+  "<project>": { key: "project", find: "lu projects" },
+  "<repository>": { find: "lu project <project>" },
+  "<name>": { find: "lu run show <run> (its artifacts)" },
+  "<issue|all>": { find: "lu tickets query" },
+};
+
+/**
+ * The exact corrected call for a refused one: the closest usage's verb with the caller's ids, any
+ * missing required id filled from `known`. When a required id is still missing it says so instead of
+ * emitting a call that would fail: "retry needs <run>: find one with lu run list, then {...}".
+ */
+export function retryFor(args: string[], known: KnownIds = {}): string | undefined {
   const { verb, rest } = parseRuntimeArgs(args);
   const words = [...verb, ...rest];
   const best = closestUsages(words, 1)[0];
   if (!best) return undefined;
-  const bestVerb = best.split(" ").filter((p) => !/^[<[]|^\.\.\.$|^--/.test(p));
+  const parts = best.split(" ");
+  const bestVerb = parts.filter((p) => !/^[<[]|^\.\.\.$|^--/.test(p));
+  const required = parts.filter((p) => p.startsWith("<"));
   // Drop the caller's words that are part of either verb; keep their ids and flags.
   const keep = words.filter((w) => !bestVerb.includes(w) && !verb.includes(w));
-  return `retry: ${JSON.stringify({ args: [...bestVerb, ...keep] })}`;
+  const ids = keep.filter((w) => !w.startsWith("-"));
+  const flags = keep.filter((w) => w.startsWith("-"));
+  const filled: string[] = [];
+  const missing: string[] = [];
+  required.forEach((slot, i) => {
+    const given = ids[i];
+    const fromKnown = SLOTS[slot]?.key ? known[SLOTS[slot]!.key!] : undefined;
+    if (given) filled.push(given);
+    else if (fromKnown) filled.push(fromKnown);
+    else {
+      missing.push(slot);
+      filled.push(slot);
+    }
+  });
+  const call = [...bestVerb, ...filled, ...ids.slice(required.length), ...flags];
+  if (missing.length) {
+    const how = missing.map((m) => `${m}: find one with ${SLOTS[m]?.find ?? "lu home"}`).join("; ");
+    return `retry needs ${missing.join(" ")} (${how}), then ${JSON.stringify({ args: call })}`;
+  }
+  return `retry: ${JSON.stringify({ args: call })}`;
 }
 
 /** [min, max] positional arguments after the verb, or undefined when not checked. */
@@ -142,7 +188,7 @@ export function closestUsages(words: string[], n = 4): string[] {
  * look valid. Unknown verbs and wrong argument counts are reported; forbidden verbs are left to the
  * allowlist's own message.
  */
-export function usageProblem(args: string[]): string | undefined {
+export function usageProblem(args: string[], known: KnownIds = {}): string | undefined {
   const { verb, rest } = parseRuntimeArgs(args);
   const words = [...verb, ...rest];
   // Repository discovery has no verb of its own: `project <id>` lists a project's repositories.
@@ -151,7 +197,7 @@ export function usageProblem(args: string[]): string | undefined {
     : "";
   const forms = () => `Closest valid forms: ${closestUsages(words).map((u) => `lu ${u}`).join(" · ")}.${repoHint}`;
   const rule = runtimeRule(args);
-  if (!rule) return `\`lu ${args.join(" ")}\` is not an allowlisted runtime verb. ${forms()}\n${retryFor(args) ?? ""}`.trimEnd();
+  if (!rule) return `\`lu ${args.join(" ")}\` is not an allowlisted runtime verb. ${forms()}\n${retryFor(args, known) ?? ""}`.trimEnd();
   if (rule.forbidden) return undefined;
   const usage = RUNTIME_USAGE[verb.join(" ")];
   const ar = usage ? arity(usage) : undefined;

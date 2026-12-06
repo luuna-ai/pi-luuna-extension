@@ -269,6 +269,11 @@ export function createLuuna(pi: ExtensionAPI, options: { runtimeBin?: string } =
         onDelegated: (plan, note) => watch?.watcher.noteDelegation(plan, note),
         gate: (args, ctx) => autonomyCtl?.gate(args, ctx) ?? Promise.resolve({ ok: true as const }),
         sentinel: () => sentinel,
+        recent: () => {
+          // The newest active run the watcher knows: executing first, then waiting.
+          const r = watch?.watcher.active().sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))[0];
+          return r ? { run: r.id, ticket: r.ticket, plan: r.plan, project: projectId, ...(/^scouting-/.test(r.id) ? { scouting: r.id } : {}) } : { project: projectId };
+        },
         downReason: () => (runtimeDown ? `${runtimeDown}, then start a new Pi session` : undefined),
       });
       runtimeToolRegistered = true;
