@@ -252,12 +252,32 @@ test("follows source, stdin scripts, su -c, flock, script and busybox", () => {
   assert.deepEqual(luCalls("su -c 'whoami' lu"), []);
 });
 
+/** Best of `n` runs, in ms: the least disturbed by machine load. */
+function bestOf(n: number, fn: () => unknown): number {
+  let best = Infinity;
+  for (let i = 0; i < n; i++) {
+    const start = performance.now();
+    fn();
+    best = Math.min(best, performance.now() - start);
+  }
+  return best;
+}
+
 test("stays fast and bounded on 1 MB hostile commands", () => {
   const MB = 1 << 20;
-  const fill = (unit: string, tail: string) => unit.repeat(Math.ceil(MB / unit.length)) + tail;
-  let quoted = "lu plan list";
-  while (quoted.length < MB) quoted = "bash -c " + JSON.stringify(quoted);
-  const cases: [string, string, string[][] | undefined][] = [
+  // Wall-clock limits flake under load (runtime builds on this machine), so time is checked for
+  // growth, not speed: each 1 MB case is compared with the same case at 1/16 the size, measured in
+  // the same process right before it. Linear work grows ~16x (measured 12-18x), quadratic ~256x; the bound (32x, plus
+  // 50 ms of slack for noise on tiny timings) sits between. A hard 10 s ceiling (normal: well under
+  // 100 ms) still catches a blowup the ratio could hide.
+  const SMALL = MB / 16;
+  const fill = (unit: string, tail: string) => (size: number) => unit.repeat(Math.ceil(size / unit.length)) + tail;
+  const nest = (size: number) => {
+    let q = "lu plan list";
+    while (q.length < size) q = "bash -c " + JSON.stringify(q);
+    return q;
+  };
+  const cases: [string, (size: number) => string, string[][] | undefined][] = [
     ["xargs chain", fill("xargs ", "lu plan list"), PLAN],
     ["xargs options chain", fill("xargs -n 1 -I{} ", "lu plan list"), PLAN],
     ["prefix chain", fill("sudo -u x nice -n 1 timeout 5 ", "lu plan list"), PLAN],
@@ -265,17 +285,20 @@ test("stays fast and bounded on 1 MB hostile commands", () => {
     ["nested ${", fill("echo ${x:-", "$(lu plan list)"), undefined],
     ["nested $(", fill("$(", "lu plan list"), undefined],
     ["nested $((", fill("$((", "$(lu plan list)"), undefined],
-    ["nested bash -c", quoted, undefined],
+    ["nested bash -c", nest, undefined],
     ["eval chain", fill("eval ", "lu plan list"), undefined],
     ["separators", fill(";", "lu plan list"), PLAN],
     ["repeated calls", fill("lu plan list; ", ""), PLAN],
     ["case patterns", fill("case x in a) ", "lu plan list"), PLAN],
   ];
-  for (const [name, command, expected] of cases) {
-    const start = performance.now();
-    const calls = luCalls(command);
-    const ms = performance.now() - start;
-    assert.ok(ms < 500, `${name} took ${Math.round(ms)} ms`);
+  for (const [name, build, expected] of cases) {
+    const small = build(SMALL);
+    const command = build(MB);
+    const base = bestOf(3, () => luCalls(small));
+    let calls: string[][] = [];
+    const ms = bestOf(2, () => (calls = luCalls(command)));
+    assert.ok(ms < 10_000, `${name} took ${Math.round(ms)} ms (hard ceiling 10 s)`);
+    assert.ok(ms < 32 * base + 50, `${name}: ${Math.round(ms)} ms at 1 MB vs ${base.toFixed(1)} ms at 64 KB, more than linear growth`);
     assert.ok(process.memoryUsage().heapUsed < 512 * MB, `${name} left a ${process.memoryUsage().heapUsed} byte heap`);
     if (expected) assert.deepEqual(calls, expected, name);
     else assert.ok(calls.length > 0, `${name} found no call`);
